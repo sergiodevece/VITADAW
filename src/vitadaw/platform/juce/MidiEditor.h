@@ -12,8 +12,11 @@ public:
     MidiEditorWindow(commands::ICommandDispatcher&, application::DawApplication&,
                      std::optional<tracks::TrackId> = {});
     void closeButtonPressed() override;
+    bool canModalEventBeSentToComponent(const juce::Component*) override;
     [[nodiscard]] bool hasPendingEdits() const;
     std::function<void()> trackPrinted;
+    [[nodiscard]] static juce::Image diagnosticView(commands::ICommandDispatcher&,
+                                                    application::DawApplication&);
 private:
     class Editor;
     Editor* editor_{}; // owned as dialog content

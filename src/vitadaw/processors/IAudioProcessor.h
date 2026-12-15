@@ -101,6 +101,16 @@ public:
         const ProcessorState& state) const = 0;
 };
 
+// Capability supplied by the platform after explicit approval of one
+// scanned effect. create and capture are control-side operations only.
+class ExternalEffectPermit : public IAudioProcessorFactory {
+public:
+    [[nodiscard]] virtual bool capture(ProcessorState& copy) const = 0;
+};
+
+[[nodiscard]] std::unique_ptr<IAudioProcessor> createExternalEffect(
+    const ProcessorState& state);
+
 [[nodiscard]] const IAudioProcessorFactory& internalAudioProcessorFactory()
     noexcept;
 

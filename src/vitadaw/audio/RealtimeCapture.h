@@ -14,9 +14,10 @@ namespace vitadaw::audio {
 // Portable single-producer/single-consumer PCM exchange.
 //
 // Threads. The audio callback is the sole producer: it calls begin(), capture()
-// and stop(), and may fail() a take it cannot capture. The control thread (the
-// recording service) is the sole consumer and the only caller of prepare(),
-// reset(), prepareRequest(), clearPreparedRequest(), drain() and snapshot().
+// and stop(), and may fail() a take it cannot capture. The control thread owns
+// prepare(), reset(), prepareRequest(), clearPreparedRequest() and snapshot().
+// The sole consumer calls drain() on a dedicated worker or in a synchronous
+// harness. Join it before reset() or any new prepare().
 // Any thread may call fail() or failSession(). prepare() reallocates the ring,
 // so it must run with no callback in flight; VitaDAW guarantees this by
 // detaching the callback under JUCE's callback lock before every preflight.

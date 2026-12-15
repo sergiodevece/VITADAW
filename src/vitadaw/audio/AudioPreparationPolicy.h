@@ -10,6 +10,10 @@
 
 namespace vitadaw::audio {
 
+// Shared by the loader and the device adapter. Resident PCM remains bounded
+// across active and staged sessions. Capturing to disk does not use this pool.
+inline constexpr std::size_t residentAudioBudgetBytes = 1024U * 1024U * 1024U;
+
 enum class PreparationValidationError {
     none,
     invalidSampleRate,

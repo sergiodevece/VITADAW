@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <numbers>
 #include <string_view>
 #include <vector>
 
@@ -145,9 +146,103 @@ bool consumeStreaming(void* context, audio::ConstAudioBlockView block) noexcept 
     return true;
 }
 
+void checkOfflineResampling() {
+    constexpr std::int64_t length = 12001;
+    std::vector<float> left(length), right(length);
+    const auto run = [&](double in, double out, std::size_t block, bool highQuality,
+                         std::int64_t begin = 0, std::int64_t end = length) {
+        const auto src = stereoSource({1},left,right,in);
+        auto spec = baseSpecification(in);
+        addSourceSpecification(spec,src);
+        addTrack(spec,{1},media::AudioChannelLayout::stereo,
+                 {{{1},{1},{0},{double(length)},{0}}});
+        auto result = audio::renderOffline(spec, std::span{&src,1},
+            {{begin},{end},timeline::SampleRate{out},2,block,highQuality});
+        const auto expected = static_cast<std::size_t>(std::ceil(double(end-begin)*out/in));
+        check(result.success() && result.renderedFrames.value==expected &&
+              result.channels.size()==2 && result.channels[0].size()==expected &&
+              result.channels[1].size()==expected, "exact conversion length and channels");
+        return result.channels;
+    };
+
+    // The test sinusoids have no file or device output. Compare the middle
+    // of the signal with an analytic reference, excluding the zero padding.
+    const auto tone = [](double frequency, std::size_t sample, double rate) {
+        return 0.5*std::sin(2.0*std::numbers::pi_v<double>*sample*frequency/rate);
+    };
+    const auto probe = [&](double in, double out, double frequency, bool stopband) {
+        for (std::size_t n=0; n<left.size(); ++n) {
+            left[n] = static_cast<float>(tone(frequency,n,in));
+            right[n] = -left[n];
+        }
+        const auto converted = run(in,out,257,true);
+        const auto baseline = run(in,out,257,false);
+        const auto& y = converted.front();
+        double reference{}, energy{}, linear{}, residual{};
+        for (std::size_t n=512; n<y.size()-512; ++n) {
+            check(std::isfinite(y[n]) && y[n]==-converted.back()[n], "stereo polarity preserved");
+            const double x = tone(frequency,n,out);
+            reference += x*x;
+            energy += double(y[n])*y[n];
+            linear += double(baseline[0][n])*baseline[0][n];
+            residual += (double(y[n])-x)*(double(y[n])-x);
+        }
+        check(reference>0, "test frequency has energy");
+        const auto gain = 10*std::log10(std::max(energy/reference,1.e-30));
+        const auto legacy = 10*std::log10(std::max(linear/reference,1.e-30));
+        const auto error = 10*std::log10(std::max(residual/reference,1.e-30));
+        std::cout << "SRC " << in << " -> " << out << " Hz, probe " << frequency
+                  << " Hz, legacy RMS " << legacy << " dB, HQ RMS " << gain << " dB";
+        if (!stopband) std::cout << ", HQ error " << error << " dB";
+        std::cout << '\n';
+        if (stopband) check(gain < -80.0 && legacy > -10.0, "reject aliased tone");
+        else check(std::abs(gain)<0.02 && error < -60.0, "passband response and waveform");
+    };
+    probe(48000,44100,1000,false);
+    probe(48000,44100,10000,false);
+    probe(48000,44100,20000,false);
+    probe(48000,44100,23000,true);
+    probe(48000,24000,18000,true);
+    probe(44100,96000,19000,false);
+
+    std::fill(left.begin(),left.end(),0.f);
+    std::fill(right.begin(),right.end(),0.f);
+    left[1234] = 1.f;
+    right[2345] = 1.f;
+    const auto peak = [](const auto& data) { return std::max_element(data.begin(),data.end())-data.begin(); };
+    const auto up = run(48000,96000,127,true,1000,3100);
+    check(peak(up[0])==468 && peak(up[1])==2690, "zero-centred sinc preserves cropped impulse positions");
+    check(run(48000,44100,1,true)==run(48000,44100,511,true), "independent of input partitions");
+    check(run(48000,48000,64,true)==run(48000,48000,64,false), "equal rates transparent");
+    const auto excluded = run(48000,44100,7,true,1235,2345);
+    for (const auto& channel:excluded)
+        check(std::all_of(channel.begin(),channel.end(),[](float v){return v==0.f;}),
+              "excluded impulse cannot bleed across selected range");
+    const auto shortRange = run(384000,8000,1,true,1234,1235);
+    check(shortRange[0].front()>0 && shortRange[1].front()==0, "tiny range with large downsample ratio");
+    const auto longRatio = run(8000,384000,7,true,1234,1235);
+    check(peak(longRatio[0])==0 && longRatio[0].size()==48, "large upsample ratio");
+    const audio::OfflineRenderRequest request{{0},{12803},timeline::SampleRate{44100},1,3,true};
+    StreamingProbe sink;
+    CancellationProbe cancel;
+    const auto cancellation = audio::renderOfflineBlocks(baseSpecification(48000),{},request,
+        {&sink,consumeStreaming},{&cancel,cancelAfterFirstBlock,captureProgress});
+    check(cancellation.status==audio::OfflineRenderStatus::cancelled &&
+          cancellation.renderedFrames.value==3 && cancel.completed==3 &&
+          cancel.total==11763 && sink.frames==3 && sink.silenceOnly,
+          "conversion cancellation counts output frames only");
+    const auto failure = audio::renderOfflineBlocks(baseSpecification(48000),{},request,
+        {&sink,[](void*,audio::ConstAudioBlockView) noexcept {return false;}});
+    check(failure.status==audio::OfflineRenderStatus::consumerFailed &&
+          failure.renderedFrames.value==0, "failed consumer does not publish progress");
+    check(!audio::offlineRenderOutputFrameCount(request,timeline::SampleRate{1}),
+          "reject extreme conversion rates");
+}
+
 } // namespace
 
 int main() {
+    checkOfflineResampling();
     constexpr float centre = 0.70710678F;
 
     // A: no plan content still has an explicit render range and yields silence.
@@ -209,6 +304,40 @@ int main() {
     checkNear(seek.channels[1][4], sweep.channels[1][4], "rate-independent endpoint");
     lane.automation->end.value = 0;
     check(!render(automated, std::span{&mono, 1}, 0, 8).success(), "invalid prepared ramp rejected");
+    lane.automation = mixer::TrackAutomation::curves(
+        {{{0}, 0}, {{2}, -100}, {{4}, 0}}, {{{0}, -1}, {{4}, 1}, {{6}, -1}});
+    const auto points = render(automated, std::span{&mono, 1}, 0, 8, 3);
+    check(points.success() && points.channels == renderRealtimeEquivalent(
+              automated, std::span{&mono, 1}, 0, 8, 5), "points at different block partitions");
+    checkNear(points.channels[0][0], 1, "frame-zero point overrides static gain");
+    checkNear(points.channels[0][1], 3.0F / std::sqrt(10.0F), "independent lane interpolation");
+    checkNear(points.channels[1][1], 1.0F / std::sqrt(10.0F), "normalized mono power");
+    checkNear(points.channels[0][2], 0, "interior gain zero at exact frame");
+    checkNear(points.channels[1][4], 5, "pan target right with unity gain");
+    checkNear(points.channels[0][5], 6 * centre, "interior pan crosses centre");
+    checkNear(points.channels[0][7], 8, "gain and pan final values held");
+    const auto jumped = render(automated, std::span{&mono, 1}, 3, 8, 2);
+    check(jumped.success() && jumped.channels == renderRealtimeEquivalent(
+              automated, std::span{&mono, 1}, 3, 8, 1), "seek into segment at nonzero offset");
+    for (std::size_t ch = 0; ch < 2; ++ch)
+        for (std::size_t n = 0; n < 5; ++n)
+            checkNear(jumped.channels[ch][n], points.channels[ch][n+3], "seek honors absolute point position");
+    lane.automation->enabled = false;
+    const auto dry = render(automated, std::span{&mono, 1}, 0, 8);
+    check(dry.success(), "bypassed curves render");
+    checkNear(dry.channels[0][2], 1.5F, "static gain when bypassed");
+    checkNear(dry.channels[1][4], 0, "static pan when bypassed");
+    lane.automation = mixer::TrackAutomation::curves({{{0}, 0}}, {});
+    const auto volumeOnly = render(automated, std::span{&mono, 1}, 0, 8);
+    check(volumeOnly.success(), "single frame-zero point accepted");
+    checkNear(volumeOnly.channels[0][4], 5, "empty pan lane leaves pan static");
+    lane.automation = mixer::TrackAutomation::curves({}, {{{2}, 1}});
+    const auto panOnly = render(automated, std::span{&mono, 1}, 0, 8);
+    check(panOnly.success(), "pan-only points render");
+    checkNear(panOnly.channels[1][1], centre, "from static pan to first target respecting static volume");
+    lane.automation = mixer::TrackAutomation::curves({{{3}, 0}, {{1}, -10}}, {});
+    check(!render(automated, std::span{&mono, 1}, 0, 8).success(), "unsorted points refused");
+
     auto balanced = stereoSpec;
     balanced.tracks[0].mix = mixer::prepareLinear(1.0F, {-1.0F});
     balanced.tracks[0].automation = mixer::TrackAutomation{{2}, {0.0F}, {1.0F}};

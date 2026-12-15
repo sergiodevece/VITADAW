@@ -185,6 +185,10 @@ public:
     [[nodiscard]] processors::ProcessorInstanceId addProcessor(
         const processors::InsertTarget& target,
         processors::ProcessorType type);
+    [[nodiscard]] processors::ProcessorInstanceId appendProcessor(
+        const processors::InsertTarget&,processors::ProcessorState);
+    [[nodiscard]] bool restoreExternalProcessor(const processors::ProcessorState&);
+    [[nodiscard]] bool setMidiRegion(tracks::TrackId,std::optional<midi::Region>);
     [[nodiscard]] bool removeProcessor(
         processors::ProcessorInstanceId processor) noexcept;
     [[nodiscard]] bool moveProcessor(processors::ProcessorInstanceId processor,

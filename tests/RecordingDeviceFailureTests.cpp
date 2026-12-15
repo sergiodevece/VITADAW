@@ -21,6 +21,8 @@
 
 #include "vitadaw/platform/juce/JuceAudioDeviceAdapter.h"
 #include "vitadaw/platform/files/RecoveryInventory.h"
+#include "vitadaw/platform/files/CaptureRecovery.h"
+#include <fstream>
 
 #include <algorithm>
 #include "vitadaw/application/DawApplication.h"
@@ -40,6 +42,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 
 namespace {
 using namespace vitadaw;
@@ -261,6 +266,12 @@ public:
     }
     static audio::DeviceProcessingState engineState(const JuceAudioDeviceAdapter& adapter) {
         return adapter.realtimeEngine_.deviceState();
+    }
+    static void stallWriterForThisTake(JuceAudioDeviceAdapter& adapter) {
+        adapter.stallRecordingWorkerForTest_ = true;
+    }
+    static void setCheckpointFault(JuceAudioDeviceAdapter& adapter, bool fail) {
+        adapter.recordingIoFaults_.failSync = fail;
     }
     static bool writerOpen(const JuceAudioDeviceAdapter& adapter) {
         return adapter.recordingWriter_ != nullptr;
@@ -908,9 +919,10 @@ void c1PreparedTransitionUnderConcurrency() {
 // terminal transition wins and keeps its reason.
 void m1OverflowWinsOverWatchdog() {
     Rig rig{"m1-overflow"};
+    Access::stallWriterForThisTake(rig.adapter);
     rig.beginTake();
     for (int guard = 0; guard < 1000 && !Access::capture(rig.adapter).terminal(); ++guard)
-        rig.render(); // no timer pass: the ring overflows
+        rig.render(); // stalled consumer: the ring overflows
     const auto accepted = rig.accepted();
     check(Access::capture(rig.adapter).failure == audio::RecordingFailure::overflow,
           "the ring overflowed");
@@ -1446,6 +1458,247 @@ void armDual(Rig& rig) {
           "explicit secondary arm keeps primary and assigns input 2");
 }
 
+// Only the virtual producer is throttled. No serviceRecording or UI timer call
+// occurs until Stop. Limit its artificial lead to half of the two-second ring.
+void waitForWorker(Rig& rig) {
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (Access::telemetry(rig.adapter).occupancyFrames >= 48000 &&
+           !Access::capture(rig.adapter).terminal()) {
+        check(Clock::now() < deadline, "independent disk service made progress");
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    }
+}
+
+void backgroundWriter() {
+    Rig rig{"autonomous-writer"};
+    rig.beginTake();
+    for (int i = 0; i < 1500; ++i) {
+        if (i % 32 == 0) waitForWorker(rig);
+        rig.render();
+    }
+    const auto t = Access::telemetry(rig.adapter);
+    check(t.consumedFrames > 5 * 48000 && t.producedFrames == rig.offered &&
+          t.lossless(), "dedicated consumer survives missing UI ticks");
+    // Open the synced checkpoint while capture is still active, without
+    // using the writer's file descriptor or its buffered metadata.
+    const auto prefix = readMonoWav(rig.audio(".Recording 000001.1.part.wav"));
+    check(prefix.size() >= 5 * 48000 && prefix.size() <= rig.offered &&
+          isTakePrefix(prefix, prefix.size()), "checkpoint retains readable, exact prefix");
+    const auto accepted = rig.offered;
+    rig.stopTake();
+    check(rig.app.recordingPhase() == audio::RecordingPhase::complete &&
+          isTakePrefix(readMonoWav(rig.audio("Recording 000001.wav")), accepted),
+          "background producer preserves all frames and updates header on stop");
+}
+
+void backgroundWriterFault() {
+    Rig rig{"writer-fault"};
+    Access::setCheckpointFault(rig.adapter, true);
+    rig.beginTake();
+    for (int i = 0; i < 1500 && !Access::capture(rig.adapter).terminal(); ++i) {
+        if (i % 32 == 0) waitForWorker(rig);
+        rig.render();
+    }
+    check(Access::capture(rig.adapter).failure == audio::RecordingFailure::writerFailed,
+          "failed checkpoint halts capture without UI service");
+    rig.tick();
+    check(rig.app.recordingPhase() == audio::RecordingPhase::failed &&
+          rig.app.project().sources().empty() && !Access::writerOpen(rig.adapter) &&
+          std::filesystem::exists(rig.audio(".Recording 000001.1.part.wav")) &&
+          !std::filesystem::exists(rig.audio("Recording 000001.wav")),
+          "failed checkpoint never commits, retains and closes the temporary");
+    Access::setCheckpointFault(rig.adapter, false);
+    rig.render();
+    rig.tick();
+    checkNewTakePublishes(rig, "Recording 000002.wav", 9);
+}
+
+// Synthetic, non-musical values. Both coordinates are exactly representable;
+// the channel pair distinguishes all frame indices in a 30-minute take.
+float dualSample(std::uint64_t frame, unsigned channel) {
+    const auto index = channel == 0 ? (frame & 0x7fffffU)
+        : ((frame * 7919U + 41U + (frame >> 23U)) & 0x7fffffU);
+    return static_cast<float>(static_cast<int>(index) - 4194304) / 8388608.0F;
+}
+
+void checkWavInBlocks(const std::filesystem::path& path, std::uint64_t frames,
+                      unsigned firstInput, unsigned channels) {
+    juce::WavAudioFormat format;
+    std::unique_ptr<juce::AudioFormatReader> reader{format.createReaderFor(
+        new juce::FileInputStream(juce::File{juce::String(path.string())}), true)};
+    check(reader && reader->numChannels == channels && reader->sampleRate == 48000 &&
+          reader->bitsPerSample == 32 && reader->usesFloatingPointData &&
+          reader->lengthInSamples == static_cast<juce::int64>(frames),
+          "independent JUCE reader confirms WAV shape, rate and duration");
+    juce::AudioBuffer<float> pcm(static_cast<int>(channels), 8192);
+    for (std::uint64_t pos = 0; pos < frames;) {
+        const int n = static_cast<int>(std::min<std::uint64_t>(8192, frames - pos));
+        check(reader->read(&pcm, 0, n, static_cast<juce::int64>(pos), true, true),
+              "bounded readback");
+        for (unsigned c = 0; c < channels; ++c) {
+            const float* samples = pcm.getReadPointer(static_cast<int>(c));
+            for (int i = 0; i < n; ++i) {
+                if (samples[i] != dualSample(pos + i, firstInput + c))
+                    check(false, "sample loss, duplication, skew or corruption");
+            }
+        }
+        pos += n;
+    }
+}
+
+void printRss(const char* label) {
+#if defined(__APPLE__)
+    struct rusage usage{};
+    if (::getrusage(RUSAGE_SELF,&usage) == 0)
+        std::cout << label << " peak_rss_bytes=" << usage.ru_maxrss << std::endl;
+    else std::cout << label << " peak_rss_unavailable" << std::endl;
+#else
+    (void)label;
+#endif
+}
+
+// The 30-minute form is a separate, opt-in stress run (~1.4 GB of temporary
+// audio). The shorter CTest exercises the very same path on every build.
+void continuousDual(std::uint64_t seconds) {
+    Rig rig{seconds > 60 ? "studio-30min" : "studio-short"};
+    armDual(rig);
+    const auto frames = seconds * 48000;
+    check(frames % blockFrames == 0, "test covers complete callback blocks");
+    check(std::filesystem::space(rig.path(".")).available > frames * 16 + 64 * 1024 * 1024,
+          "test has enough free space for stereo and two mono WAVs");
+    std::array<float, blockFrames> left{}, right{};
+    const auto t0 = Clock::now();
+    rig.beginTake();
+    printRss("start");
+    for (std::uint64_t pos = 0; pos < frames; pos += blockFrames) {
+        if (pos % (blockFrames * 32) == 0) waitForWorker(rig);
+        for (int frame = 0; frame < blockFrames; ++frame) {
+            left[frame] = dualSample(pos + frame, 0);
+            right[frame] = dualSample(pos + frame, 1);
+        }
+        const auto hostTimeNs = 1000000000ULL + (pos * 1000000000ULL) / 48000;
+        const std::uint64_t ns = hostTimeNs;
+        rig.device().render(left.data(), blockFrames, &ns, right.data());
+        if (pos < frames / 2 && pos + blockFrames >= frames / 2) printRss("midpoint");
+    }
+    const auto t1 = Clock::now();
+    printRss("before_stop");
+    const auto telemetry = Access::telemetry(rig.adapter);
+    std::cout << "synthetic_seconds=" << seconds << " frames=" << frames
+              << " channels=2 rate=48000 block=256 callbacks=" << telemetry.captureCalls
+              << " produced=" << telemetry.producedFrames
+              << " consumed_before_stop=" << telemetry.consumedFrames
+              << " dropped=" << telemetry.droppedFrames << " overflow=" << telemetry.overflowEvents
+              << " ring_capacity=" << telemetry.ringCapacityFrames
+              << " ring_peak=" << telemetry.peakOccupancyFrames
+              << " accelerated_capture_seconds=" << std::chrono::duration<double>(t1-t0).count()
+              << std::endl;
+    check(telemetry.lossless() && telemetry.producedFrames == frames &&
+          telemetry.captureCalls == frames / blockFrames && telemetry.ringCapacityFrames == 96000 &&
+          telemetry.peakOccupancyFrames <= telemetry.ringCapacityFrames &&
+          telemetry.consumedFrames >= frames - telemetry.ringCapacityFrames &&
+          rig.adapter.preparedAudioBytes() == 0, "disk capture bounded and continuous without UI ticks");
+    rig.stopTake();
+    const auto t2 = Clock::now();
+    printRss("prepared");
+    std::cout << "stop_seconds=" << std::chrono::duration<double>(t2-t1).count()
+              << " resident_pcm_bytes=" << rig.adapter.preparedAudioBytes()
+              << " status=" << rig.app.recordingError() << std::endl;
+    const auto& p = rig.app.project();
+    check(rig.app.recordingPhase() == audio::RecordingPhase::complete &&
+          p.sources().size() == 2 && p.tracks().size() == 2 &&
+          rig.adapter.preparedAudioBytes() == frames * 8 &&
+          rig.app.waveformCache().size() == 2, "stereo archive and two ready-to-play tracks");
+    for (const auto& track : p.tracks())
+        check(track.clips.size() == 1 && track.clips[0].duration.value == double(frames) &&
+              track.clips[0].projectStart.value == 0, "region starts match and are sample-aligned");
+    checkWavInBlocks(rig.audio("Recording 000001.wav"), frames, 0, 2);
+    checkWavInBlocks(rig.audio("Recording 000001 Input 1.wav"), frames, 0, 1);
+    checkWavInBlocks(rig.audio("Recording 000001 Input 2.wav"), frames, 1, 1);
+    const auto probe = [&] {
+        return rig.app.renderOffline({{static_cast<std::int64_t>(frames - 8192)},
+                                      {static_cast<std::int64_t>(frames)},
+                                      timeline::SampleRate{48000}, 2, 257});
+    };
+    const auto before = probe();
+    check(before.success() && before.channels.size() == 2 &&
+          before.channels[0].size() == 8192 && std::any_of(before.channels[0].begin(),
+          before.channels[0].end(), [](float x) { return x != 0; }), "tail renders from resident PCM");
+    using commands::CommandStatus;
+    using commands::LoadProject;
+    check(rig.send(commands::SaveProject{}).status == CommandStatus::accepted &&
+          rig.send(LoadProject{{}, false, LoadProject::Source::emptySession}).status ==
+              CommandStatus::accepted && p.tracks().empty() && rig.adapter.preparedAudioBytes() == 0,
+          "save and empty session releases old resident PCM");
+    check(rig.send(LoadProject{rig.path("project.vitadaw")}).status == CommandStatus::accepted &&
+          p.sources().size() == 2 && rig.app.waveformCache().size() == 2,
+          "long take reopens from disk");
+    const auto after = probe();
+    check(after.success() && after.channels == before.channels, "same tail render after reopen");
+    printRss("reopened");
+    std::cout << "sample_comparisons=" << frames * 4
+              << " readback_save_reload_seconds=" << std::chrono::duration<double>(Clock::now()-t2).count()
+              << std::endl;
+}
+
+#if defined(__APPLE__)
+void recoverInterruptedTake() {
+    namespace rescue = platform::files::capture_recovery;
+    Rig rig{"recover-capture"};
+    armDual(rig);
+    rig.beginTake();
+    constexpr std::size_t frames = 1500 * blockFrames;
+    std::array<float, blockFrames> left{}, right{};
+    for (std::size_t pos = 0; pos < frames; pos += blockFrames) {
+        if (pos % (blockFrames * 32) == 0) waitForWorker(rig);
+        for (int i = 0; i < blockFrames; ++i) {
+            left[i] = dualSample(pos + i, 0);
+            right[i] = dualSample(pos + i, 1);
+        }
+        rig.device().render(left.data(), blockFrames, nullptr, right.data());
+    }
+    const auto temp = rig.audio(".Recording 000001.1.part.wav");
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (std::filesystem::file_size(temp) < 104 + frames * 8) {
+        check(Clock::now() < deadline, "all frames drained before crash snapshot");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    // Snapshot while the active writer has NOT rewritten its final header.
+    // Tear the last frame in the copy to emulate a mid-block interruption.
+    const auto snapshot = rig.path("crash");
+    std::filesystem::create_directory(snapshot);
+    for (const auto& entry : std::filesystem::directory_iterator(temp.parent_path()))
+        std::filesystem::copy_file(entry.path(), snapshot / entry.path().filename());
+    rig.stopTake();
+    check(rescue::scan(temp.parent_path()).candidates.empty(),
+          "do not offer an already published take");
+    const auto source = snapshot / temp.filename();
+    const auto scan = rescue::scan(snapshot);
+    check(scan.error.empty() && scan.candidates.size() == 1 &&
+          scan.candidates.front().frames == frames, "recover beyond checkpoint header");
+    std::filesystem::resize_file(source, 104 + frames * 8 - 1);
+    check(!rescue::recover(scan.candidates.front()).error.empty(),
+          "stale selection cannot authorize a different length");
+    const auto retry = rescue::scan(snapshot);
+    check(retry.candidates.size() == 1 && retry.candidates.front().frames == frames - 1,
+          "only whole frames qualify");
+    const auto before = platform::files::nativeProjectFileIO().read(source, 4*1024*1024);
+    check(before.result.success(), "crash snapshot is readable");
+    const auto copy = rescue::recover(retry.candidates.front());
+    check(copy.error.empty() && copy.output.filename() == "Recovered Recording 000001.1.wav",
+          "recovery creates a new named WAV");
+    checkWavInBlocks(copy.output, frames-1, 0, 2);
+    check(!rescue::recover(retry.candidates.front()).error.empty() &&
+          platform::files::nativeProjectFileIO().read(source,4*1024*1024).bytes == before.bytes,
+          "recovery collision preserves source and destination");
+    std::filesystem::rename(source,snapshot/"moved.wav");
+    std::filesystem::create_symlink("moved.wav",source);
+    check(rescue::scan(snapshot).candidates.empty() &&
+          !rescue::recover(retry.candidates.front()).error.empty(),
+          "a substituted symlink is never read for recovery");
+}
+#endif
+
 void recordDual(Rig& rig, bool lateCollision = false) {
     rig.beginTake();
     if (lateCollision) {
@@ -1562,6 +1815,35 @@ void punchDualCrossRate() {
               "punch converts the compensated head into source frames without moving the project range");
     }
 }
+
+#if defined(__APPLE__)
+void browseRecordedTakes() {
+    namespace rescue = platform::files::capture_recovery;
+    Rig rig{"take-browser"};
+    armDual(rig);
+    recordDual(rig);
+    check(rig.send(commands::Undo{}).status == commands::CommandStatus::accepted &&
+          rig.app.project().sources().empty(), "takes remain after undo");
+    const auto source = rig.audio("Recording 000001.wav");
+    const auto folder = source.parent_path();
+    const auto take = rescue::scan(folder, true);
+    check(take.error.empty() && take.candidates.size() == 1 &&
+          take.candidates.front().frames == 40 * blockFrames && take.candidates.front().channels == 2 &&
+          rescue::locateOriginal(take.candidates.front()).output == source,
+          "only SHA-verified published stereo original is offered, without duplicates");
+    auto file = std::fstream{source, std::ios::in | std::ios::out | std::ios::binary};
+    file.seekp(-1, std::ios::end);
+    file.put(static_cast<char>(0xff));
+    file.close();
+    check(!rescue::locateOriginal(take.candidates.front()).error.empty(),
+          "stale selection rejected");
+    const auto changed = rescue::scan(folder, true);
+    check(changed.candidates.size() == 1 &&
+          !rescue::locateOriginal(changed.candidates.front()).error.empty(),
+          "same-sized edit rejected by SHA after rescan");
+}
+
+#endif
 
 void dualRecordingPublishesIndependently() {
     {
@@ -1737,8 +2019,9 @@ void g2DeviceLossBeforeStopIsConsumed() {
 // Overflow first, then device loss: the first terminal transition wins.
 void g3OverflowThenDeviceLoss() {
     Rig rig{"g3"};
+    Access::stallWriterForThisTake(rig.adapter);
     rig.beginTake();
-    // No timer pass: the ring overflows. The take is still "prepared" until
+    // Stalled consumer: the ring overflows. The take is still "prepared" until
     // the first callback consumes beginRecord, so loop until it is terminal.
     for (int guard = 0; guard < 1000 && !Access::capture(rig.adapter).terminal(); ++guard)
         rig.render();
@@ -1802,6 +2085,14 @@ void t8DeviceLossDuringFinalization() {
 
 int main(int argc, char** argv) {
     const std::map<std::string, std::function<void()>> cases{
+        {"dual_background_roundtrip", [] { continuousDual(8); }},
+        {"dual_background_30min", [] { continuousDual(1800); }},
+#if defined(__APPLE__)
+        {"interrupted_take_recovery", recoverInterruptedTake},
+        {"browse_recorded_takes", browseRecordedTakes},
+#endif
+        {"background_writer", backgroundWriter},
+        {"background_writer_fault", backgroundWriterFault},
         {"t1_device_stop_fails_take_and_recovers", t1DeviceStopFailsTakeAndRecovers},
         {"t2a_juce_drops_device_errors", t2aJuceDropsDeviceErrors},
         {"t2b_direct_error_path_is_fail_safe", t2bDirectErrorPathIsFailSafe},

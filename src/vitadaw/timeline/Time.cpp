@@ -139,7 +139,11 @@ ProjectFrameDuration projectFramesForDeviceFrames(
 
 namespace vitadaw::timeline {
 bool Marker::isValid() const noexcept {
-    if (!isSupportedProjectFramePosition(frame) || name.empty() || name.size() > 128 ||
+    return isSupportedProjectFramePosition(frame) && validDisplayName(name, 128);
+}
+
+bool validDisplayName(std::string_view name, std::size_t maximumBytes) noexcept {
+    if (name.empty() || name.size() > maximumBytes ||
         name.find_first_not_of(' ') == std::string::npos) return false;
 
     // Reject malformed UTF-8 before an editor can create an unsavable session.

@@ -23,6 +23,8 @@
 
 namespace vitadaw::audio {
 
+class ListeningSlot;
+
 struct AudioFileMetadata {
     timeline::SampleRate sourceSampleRate;
     std::uint32_t channelCount{};
@@ -42,6 +44,8 @@ enum class AudioFilePreparationFailure : std::uint8_t {
     capacityExceeded,
     ioError,
 };
+
+class MidiPreviewBus;
 
 class PreparedAudioFile {
 public:
@@ -157,6 +161,10 @@ struct AudioFileCommitAction {
 class IAudioEngineControl {
 public:
     virtual ~IAudioEngineControl() = default;
+    // Opt in only when the adapter can publish a prepared graph to the
+    // running consumer without detaching it or resetting its clock.
+    [[nodiscard]] virtual bool supportsLiveGraphEdits() const noexcept { return false; }
+    [[nodiscard]] virtual ListeningSlot* listeningSlot() noexcept { return nullptr; }
     [[nodiscard]] virtual AudioDeviceConfigurationReadModel audioDeviceConfiguration() {
         return {};
     }
@@ -379,6 +387,7 @@ public:
     [[nodiscard]] virtual bool discardRecording(
         bool /* removePublished */) noexcept { return true; }
     virtual void confirmRecordingCommit() noexcept {}
+    [[nodiscard]] virtual MidiPreviewBus* midiPreviewBus() noexcept { return nullptr; }
 
     [[nodiscard]] virtual ExportSnapshot captureExport(std::string& error) const {
         error = "Background export is not supported";

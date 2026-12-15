@@ -8,15 +8,21 @@ VitaDAW permite grabar una toma, editarla sin modificar el WAV original y mezcla
 
 ## Estado del proyecto
 
-**15 de diciembre de 2026.** Al clonar `main` se obtienen las fuentes experimentales de **VitaDAW 0.8.4 · MONOLITH I**. No se distribuye un binario ni se declara una versión estable. Studio 0.9.0 sigue siendo un prototipo privado.
+**15 de diciembre de 2026.** Esta revisión contiene las fuentes experimentales de **VitaDAW Studio 0.9.1 · Creative Workflow**. No incluye binarios, plugins externos, dependencias de terceros ni material de las sesiones privadas. No es una versión estable.
+
+### Creative Workflow · 0.9.1
+
+Edición de regiones e inserts durante reproducción, inversión de polaridad por pista antes del primer insert, compensación de latencia y pistas MIDI editables. La entrega privada de referencia registró 134/134 casos y un smoke humano de edición y mezcla. Esos resultados no acreditan estabilidad sostenida, una validación con hardware, alojamiento AU efectivo ni todos los plugins VST3. El ensayo con LAB-S1 Heritage dependió de un VST3 privado no incluido aquí.
+
+Para verificar la compilación local con fuentes de dependencias ya disponibles, usa `scripts/verify-monolith.sh` indicando `JUCE_SOURCE` y `JSON_SOURCE`. Prueba primero con una sesión desechable o una copia. Las secciones siguientes documentan también hitos históricos; sus cifras no se acumulan.
 
 | Versión | Disponibilidad | Qué se ha probado |
 | --- | --- | --- |
 | **0.8.3 · Recording Reliability** | Hito público anterior | 98/98 pruebas de regresión superadas y tres fallos conocidos documentados. |
-| **0.8.4 · MONOLITH I** | Fuentes experimentales en `main` | 119/119 pruebas en la reproducción limpia arm64. La prueba manual de 10 pasos corresponde al prototipo original. |
+| **0.8.4 · MONOLITH I** | Fuentes experimentales del hito anterior | 119/119 pruebas en la reproducción limpia arm64. La prueba manual de 10 pasos corresponde al prototipo original. |
 | **VitaDAW Studio 0.9.0 · MONOLITH II** | Prototipo privado | 126/126 pruebas automatizadas superadas. También se simularon 30 minutos de captura dual. La prueba equivalente con una interfaz física sigue pendiente. |
 
-Cada cifra corresponde a la batería de su versión. La última etiqueta pública es [0.8.2 · Media & Recovery Foundation](https://github.com/sergiodevece/VITADAW/tree/v0.8.2-media-recovery-foundation). [CMake](CMakeLists.txt) identifica esta compilación como 0.8.4; no hay una etiqueta nueva.
+Cada cifra corresponde a la batería de su versión. La última etiqueta pública es [0.8.2 · Media & Recovery Foundation](https://github.com/sergiodevece/VITADAW/tree/v0.8.2-media-recovery-foundation). [CMake](CMakeLists.txt) identifica esta compilación como 0.9.1; no hay una etiqueta nueva.
 
 ## Novedades en la rama pública
 

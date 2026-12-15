@@ -1,9 +1,12 @@
 #pragma once
+#include "vitadaw/persistence/ProjectPersistence.h"
 
 #include "vitadaw/application/DawApplication.h"
 #include "vitadaw/application/ProjectSafety.h"
 #include "vitadaw/commands/CommandDispatcher.h"
 #include "vitadaw/platform/files/RecoveryStorage.h"
+#include "vitadaw/platform/files/PortableCopy.h"
+#include <future>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <functional>
 #include <memory>
@@ -13,7 +16,7 @@ namespace vitadaw::platform::juce_adapter {
 // All entry points and callbacks are confined to the JUCE message thread.
 // A replaced component invalidates its outstanding dialogs. A change to the
 // session while a dialog is open invalidates an earlier discard decision.
-class ProjectActions final {
+class ProjectActions final : private juce::Timer {
     using Load = commands::LoadProject;
     using SaveAs = commands::SaveProjectAs;
     using Code = persistence::PersistenceCode;
@@ -26,7 +29,7 @@ public:
                    std::function<void()> loaded)
         : dispatcher_(dispatcher), app_(app), report_(std::move(report)), loaded_(std::move(loaded)) {}
 
-    [[nodiscard]] bool busy() const noexcept { return dialog_ || chooser_ != nullptr; }
+    [[nodiscard]] bool busy() const noexcept { return dialog_ || chooser_ != nullptr || portable_.valid(); }
 
     void newProject() {
         if (!busy()) load({{}, false, Load::Source::emptySession});
@@ -80,6 +83,42 @@ public:
              });
     }
 
+    // Explicit alternative to ordinary Save As. Avoid rebinding the session
+    // because previous undo entries may still refer to the original WAVs.
+    void savePortableCopy() {
+        if (busy() || !canCopy()) return;
+        const auto& file = app_.session().projectFilePath;
+        const auto name = file.empty() ? juce::String{"Session"} :
+            juce::String{file.stem().string()} + " copy";
+        auto home = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+        if (!file.empty()) home = juce::File{juce::String{file.parent_path().string()}};
+        pick("Save copy with audio - name a new folder", home.getChildFile(name), "*",
+             juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+             [this](const juce::File& selected) {
+                 if (!canCopy()) return;
+                 const auto folder = selected.hasFileExtension("vitadaw")
+                     ? selected.withFileExtension({}) : selected;
+                 if (folder.getFileName().startsWithChar('.') || folder.exists() || folder.isSymbolicLink()) {
+                     warn("Choose a new folder name", "Existing files and folders cannot be replaced.");
+                     return;
+                 }
+                 try {
+                     auto copy = app_.project().documentData();
+                     if (!persistence::capturePortableState(copy)) {
+                         warn("Cannot copy plug-in state", "Wait for processing to finish and try again.");
+                         return;
+                     }
+                     portableFolder_ = folder;
+                     portable_ = std::async(std::launch::async, files::savePortableCopy,
+                                            std::move(copy), path(folder));
+                     startTimerHz(10);
+                     report_({State::accepted, "Copying and verifying audio. Current session stays open."});
+                 } catch (...) {
+                     warn("Cannot start copy", "Check available memory and destination. The project remains open.");
+                 }
+             });
+    }
+
     void requestQuit() {
         if (busy()) return;
         switch (application::closeAction(app_.recordingPhase(), app_.session().dirty())) {
@@ -103,9 +142,15 @@ public:
 
     void serviceAutosave(application::AutosaveSchedule& schedule) {
         const auto revision = app_.timelineRevision();
+        // Changes to the set of inserts advance the timeline revision.
+        // For a fixed set, each notification advances the independent counter.
+        std::uint64_t nativeRevision{};
+        app_.session().visitExternalEdits([&](const auto& edits) {
+            nativeRevision += edits->revision();
+        });
         if (busy() ||
             !schedule.due(application::AutosaveSchedule::Clock::now(), app_.session().dirty(), revision,
-                          app_.recordingPhase(), app_.transport().playback))
+                          app_.recordingPhase(), app_.transport().playback, nativeRevision))
             return;
         try {
             const auto directory = recoveryDirectory();
@@ -124,7 +169,7 @@ public:
             const auto result = dispatcher_.dispatch(
                 SaveAs{path(directory.getChildFile(name)), SaveAs::Mode::recoveryCopy});
             if (result.status == State::accepted) {
-                schedule.saved(revision);
+                schedule.saved(revision, nativeRevision);
                 report_({State::accepted, "Recovery copy created. Save for a permanent project."});
             } else {
                 report_({State::rejected, "Autosave failed. Save manually."});
@@ -135,6 +180,36 @@ public:
     }
 
 private:
+    bool canCopy() {
+        if (app_.transport().playback == transport::PlaybackState::stopped &&
+            application::closeAction(app_.recordingPhase(), false) == application::CloseAction::quit)
+            return true;
+        warn("Stop before copying", "Wait for playback and recording to finish, then try again.");
+        return false;
+    }
+
+    void timerCallback() override {
+        using namespace std::chrono_literals;
+        if (!portable_.valid() || portable_.wait_for(0ms) != std::future_status::ready) return;
+        stopTimer();
+        persistence::PersistenceResult result;
+        try { result = portable_.get(); }
+        catch (...) { result = {Code::ioError, persistence::PersistencePhase::write}; }
+        if (result.success()) {
+            report_({State::accepted, "Copy with audio saved. Current session unchanged."});
+            portableFolder_.revealToUser();
+            return;
+        }
+        juce::String detail = "Check permissions and free space, then try a new folder name.";
+        if (result.code == Code::mediaChanged || result.code == Code::missingMedia)
+            detail = "Missing or changed audio. Locate the original before copying.\n" +
+                     juce::String{result.path.filename().string()};
+        if (result.code == Code::destinationExists) detail = "That name is taken. Choose a new name.";
+        if (result.code == Code::durabilityUncertain)
+            detail = "A copy may be visible on disk. Keep the originals and verify the copy.";
+        warn("Copy not confirmed", detail);
+    }
+
     static juce::File recoveryDirectory() {
         auto parent = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
        #if JUCE_MAC
@@ -246,6 +321,8 @@ private:
     std::function<void()> loaded_;
     std::unique_ptr<juce::FileChooser> chooser_;
     bool dialog_{};
+    juce::File portableFolder_;
+    std::future<persistence::PersistenceResult> portable_;
     JUCE_DECLARE_WEAK_REFERENCEABLE(ProjectActions)
 };
 } // namespace vitadaw::platform::juce_adapter

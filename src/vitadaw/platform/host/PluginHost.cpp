@@ -1,7 +1,8 @@
-// One explicit bundle per invocation. Plug-in code never enters the DAW process.
+// One explicit bundle per invocation. Scanning and offline rendering execute here.
 #include <juce_audio_processors_headless/juce_audio_processors_headless.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <nlohmann/json.hpp>
+#include "BundleVerification.h"
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -62,11 +63,13 @@ void finiteSamples(const juce::AudioBuffer<float>& audio) {
 }
 
 void render(juce::AudioFormatReader& input, const StagedFile& staged,
-            juce::AudioPluginInstance& processor, bool bypass) {
+            juce::AudioPluginInstance& processor, bool bypass, juce::int64 tailFrames) {
     const int latency = bypass ? 0 : processor.getLatencySamples();
     require(latency >= 0 && latency <= input.sampleRate * 30, "Unsupported plug-in latency");
     const int channels = static_cast<int>(input.numChannels);
-    const auto duration = input.lengthInSamples;
+    const auto duration = input.lengthInSamples + tailFrames;
+    require(duration <= 0x7fff0000LL / (4 * input.numChannels),
+            "Render including tail exceeds the 2 GiB safety limit");
     auto stream = file(staged.data).createOutputStream();
     require(stream && stream->openedOk(), "Output creation failed");
     std::unique_ptr<juce::OutputStream> target = std::move(stream);
@@ -82,8 +85,10 @@ void render(juce::AudioFormatReader& input, const StagedFile& staged,
         const int count = static_cast<int>(std::min<juce::int64>(block, total - pos));
         audio.setSize(channels, count, false, false, true);
         audio.clear();
-        if (pos < duration) {
-            const int n = static_cast<int>(std::min<juce::int64>(count, duration - pos));
+        // Only read source frames. The remaining zero input keeps the effect
+        // running for its fixed latency and the user-selected decay interval.
+        if (pos < input.lengthInSamples) {
+            const int n = static_cast<int>(std::min<juce::int64>(count, input.lengthInSamples - pos));
             require(input.read(&audio, 0, n, pos, true, channels == 2), "WAV read failed");
             finiteSamples(audio);
         }
@@ -113,9 +118,20 @@ Json run(const Json& request, std::unique_ptr<StagedFile>& output) {
     const auto path = request.at("plugin").get<std::string>();
     const auto bundle = file(path);
     require(bundle.exists() && bundle.hasFileExtension("vst3;component"), "Select a VST3 or AU bundle");
+    const auto digest = vitadaw::platform::host::verifiedBundleDigest(bundle);
+#if JUCE_MAC
+    require(digest.isNotEmpty(), "Bundle signature or executable check failed");
+#endif
     const bool processing = request.contains("input");
     auto reader = processing ? openWav(request.at("input").get<std::string>()) : nullptr;
     const auto rate = reader ? reader->sampleRate : 48000.0;
+    juce::int64 tailFrames{};
+    if (request.contains("tailSeconds")) {
+        const auto& tail = request.at("tailSeconds");
+        require(processing && tail.is_number_integer() && tail>=0 && tail<=10,
+                "Tail length must be a whole number from 0 to 10 seconds");
+        tailFrames=static_cast<juce::int64>(std::llround(rate*tail.get<int>()));
+    }
     juce::AudioPluginFormatManager manager;
     juce::addHeadlessDefaultFormatsToManager(manager);
     juce::OwnedArray<juce::PluginDescription> descriptions;
@@ -167,6 +183,16 @@ Json run(const Json& request, std::unique_ptr<StagedFile>& output) {
     Json result{{"ok", true}, {"identity", identity}, {"format", description.pluginFormatName.toStdString()},
                 {"name", description.name.toStdString()}, {"latency", fx.getLatencySamples()},
                 {"parameters", Json::array()}};
+    // Pass the selected effect descriptor back to the UI. No in-process
+    // rescan when the operator explicitly opts in to trusted monitor FX.
+    result["binaryHash"] = digest.toStdString();
+    result["instrument"] = description.isInstrument;
+    result["version"] = description.version.toStdString();
+    result["uid"] = description.uniqueId;
+    result["legacy"] = description.deprecatedUid;
+    result["manufacturer"] = description.manufacturerName.toStdString();
+    result["inputs"] = description.numInputChannels;
+    result["outputs"] = description.numOutputChannels;
     for (const auto* param : parameters)
         result["parameters"].push_back({{"name", param->getName(80).toStdString()}, {"value", param->getValue()}});
     if (reader) {
@@ -174,8 +200,9 @@ Json run(const Json& request, std::unique_ptr<StagedFile>& output) {
         require(file(dest).hasFileExtension("wav"), "Destination must be a new .wav file");
         const auto bypass = request.value("bypass", false);
         output = std::make_unique<StagedFile>(dest);
-        render(*reader, *output, fx, bypass);
-        result["frames"] = reader->lengthInSamples;
+        render(*reader, *output, fx, bypass, tailFrames);
+        result["frames"] = reader->lengthInSamples + tailFrames;
+        result["tailFrames"] = tailFrames;
         result["bypass"] = bypass;
     }
     juce::MemoryBlock state;

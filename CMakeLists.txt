@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(VitaDAW VERSION 0.8.4 LANGUAGES C CXX)
+project(VitaDAW VERSION 0.9.1 LANGUAGES C CXX)
 
 # Keep the bundle, running application and JSON writer in lockstep. The
 # document schema version remains an independent compatibility contract.
@@ -46,10 +46,12 @@ add_library(vitadaw_core
     src/vitadaw/project/ProjectDocumentData.cpp
     src/vitadaw/persistence/ProjectPersistence.cpp
     src/vitadaw/platform/files/ProjectFileIO.cpp
+    src/vitadaw/platform/files/PortableCopy.cpp
     src/vitadaw/platform/files/RecoveryInventory.cpp
     src/vitadaw/platform/files/RecordingMediaIO.cpp
     src/vitadaw/processors/AudioPro.cpp
     src/vitadaw/processors/vitalab/TransientShaper.cpp
+    src/vitadaw/processors/ExternalEffect.cpp
     src/vitadaw/processors/GainProcessor.cpp
     src/vitadaw/routing/RoutingState.cpp
     src/vitadaw/timeline/Time.cpp
@@ -90,7 +92,7 @@ if(VITADAW_BUILD_APP)
     juce_add_gui_app(vitadaw_app
         PRODUCT_NAME "VitaDAW"
         COMPANY_NAME "VITALAB"
-        BUNDLE_ID "org.serxdev.vitadaw.monolith"
+        BUNDLE_ID "org.serxdev.vitadaw.studio"
         VERSION "${PROJECT_VERSION}"
         MICROPHONE_PERMISSION_ENABLED TRUE
         MICROPHONE_PERMISSION_TEXT "VitaDAW needs microphone access to record audio."
@@ -109,6 +111,10 @@ if(VITADAW_BUILD_APP)
     )
 
     include(cmake/PluginHost.cmake)
+    set(VITADAW_HERITAGE_BUNDLE "" CACHE PATH "Private, consent-only LAB-S1 VST3")
+    if(VITADAW_HERITAGE_BUNDLE)
+        target_compile_definitions(vitadaw_app PRIVATE VITADAW_HERITAGE_BUNDLE="${VITADAW_HERITAGE_BUNDLE}")
+    endif()
     target_compile_features(vitadaw_app PRIVATE cxx_std_20)
     target_link_libraries(vitadaw_app PRIVATE
         vitadaw_core
@@ -146,6 +152,10 @@ endif()
 
 if(VITADAW_BUILD_TESTS)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_executable(vitadaw_monitor_playback_tests tests/MonitorPlaybackTests.cpp)
+    target_compile_features(vitadaw_monitor_playback_tests PRIVATE cxx_std_20)
+    target_include_directories(vitadaw_monitor_playback_tests PRIVATE src)
+    add_test(NAME vitadaw_monitor_playback_tests COMMAND vitadaw_monitor_playback_tests)
     add_executable(vitadaw_temporal_integer_oracle tests/TemporalIntegerOracleDriver.cpp)
     target_link_libraries(vitadaw_temporal_integer_oracle PRIVATE vitadaw_core)
     add_test(NAME vitadaw_temporal_integer_oracle
@@ -226,7 +236,7 @@ if(VITADAW_BUILD_TESTS)
             juce::juce_audio_devices juce::juce_audio_formats)
         target_compile_definitions(vitadaw_temporal_juce_integration_tests PRIVATE
             JUCE_USE_FLAC=0 JUCE_USE_MP3AUDIOFORMAT=0 JUCE_USE_OGGVORBIS=0 JUCE_USE_CURL=0)
-        foreach(case bootstrap lifetime checkpoint rollback metronome_rates metronome_rollback run_until_stop pending_wrap)
+        foreach(case creative bootstrap lifetime checkpoint rollback metronome_rates metronome_rollback run_until_stop pending_wrap)
             add_test(NAME vitadaw_temporal_juce_${case}
                 COMMAND vitadaw_temporal_juce_integration_tests ${case})
         endforeach()
@@ -248,6 +258,12 @@ if(VITADAW_BUILD_TESTS)
             juce::juce_audio_devices juce::juce_audio_formats)
         target_compile_definitions(vitadaw_recording_device_failure_tests PRIVATE
             JUCE_USE_FLAC=0 JUCE_USE_MP3AUDIOFORMAT=0 JUCE_USE_OGGVORBIS=0 JUCE_USE_CURL=0)
+        if(APPLE)
+            add_test(NAME vitadaw_device_failure_browse_recorded_takes
+                COMMAND vitadaw_recording_device_failure_tests browse_recorded_takes)
+            add_test(NAME vitadaw_device_failure_interrupted_take_recovery
+                COMMAND vitadaw_recording_device_failure_tests interrupted_take_recovery)
+        endif()
         foreach(case
                 t1_device_stop_fails_take_and_recovers
                 t2a_juce_drops_device_errors
@@ -265,6 +281,9 @@ if(VITADAW_BUILD_TESTS)
                 punch_region_and_readback
                 punch_admission_and_short_take
                 punch_dual_cross_rate
+                background_writer
+                background_writer_fault
+                dual_background_roundtrip
                 dual_mono_recording
                 dual_mono_collision
                 dual_mono_admission
@@ -340,6 +359,27 @@ if(VITADAW_BUILD_TESTS)
     target_link_libraries(vitadaw_undo_redo_tests PRIVATE vitadaw_core)
     add_test(NAME vitadaw_undo_redo_tests COMMAND vitadaw_undo_redo_tests)
 
+    add_executable(vitadaw_cw_midi tests/MidiInstrumentTests.cpp)
+    target_link_libraries(vitadaw_cw_midi PRIVATE vitadaw_core nlohmann_json::nlohmann_json)
+    add_test(NAME vitadaw_cw_midi COMMAND vitadaw_cw_midi)
+    add_executable(vitadaw_cw_state tests/CreativeStateTests.cpp)
+    target_link_libraries(vitadaw_cw_state PRIVATE vitadaw_core nlohmann_json::nlohmann_json)
+    add_test(NAME vitadaw_cw_state COMMAND vitadaw_cw_state)
+    add_executable(vitadaw_cw_channel tests/StudioChannelModelTests.cpp)
+    target_link_libraries(vitadaw_cw_channel PRIVATE vitadaw_core nlohmann_json::nlohmann_json)
+    add_test(NAME vitadaw_cw_channel COMMAND vitadaw_cw_channel)
+    add_executable(vitadaw_cw_pdc tests/RouteLatencyTests.cpp)
+    target_link_libraries(vitadaw_cw_pdc PRIVATE vitadaw_core)
+    add_test(NAME vitadaw_cw_pdc COMMAND vitadaw_cw_pdc)
+    add_executable(vitadaw_cw_effect tests/HostedEffectCoreTests.cpp)
+    target_link_libraries(vitadaw_cw_effect PRIVATE vitadaw_core)
+    add_test(NAME vitadaw_cw_effect COMMAND vitadaw_cw_effect)
+    add_executable(vitadaw_cw_host_exchange tests/HostedEffectExchangeTests.cpp)
+    target_link_libraries(vitadaw_cw_host_exchange PRIVATE vitadaw_core)
+    add_test(NAME vitadaw_cw_host_exchange COMMAND vitadaw_cw_host_exchange)
+    add_executable(vitadaw_live_graph_tests tests/LiveGraphPublicationTests.cpp)
+    target_link_libraries(vitadaw_live_graph_tests PRIVATE vitadaw_core)
+    add_test(NAME vitadaw_live_graph_tests COMMAND vitadaw_live_graph_tests)
     add_executable(vitadaw_core_tests tests/CommandFlowTests.cpp)
     target_link_libraries(vitadaw_core_tests PRIVATE vitadaw_core)
     add_test(NAME vitadaw_core_tests COMMAND vitadaw_core_tests)
@@ -499,6 +539,18 @@ if(VITADAW_BUILD_TESTS)
     target_link_libraries(vitadaw_timeline_editing_operations_tests PRIVATE vitadaw_core)
     add_test(NAME vitadaw_timeline_editing_operations_tests
         COMMAND vitadaw_timeline_editing_operations_tests)
+
+    if(VITADAW_BUILD_APP)
+        # Explicit opt-in because it instantiates JUCE GUI components.
+        add_executable(vitadaw_studio_timeline_smoke EXCLUDE_FROM_ALL
+            tests/StudioTimelineSmoke.cpp
+            src/vitadaw/platform/juce/TimelineComponent.cpp
+            src/vitadaw/platform/juce/JuceAudioDeviceAdapter.cpp)
+        target_link_libraries(vitadaw_studio_timeline_smoke PRIVATE vitadaw_core
+            juce::juce_audio_devices juce::juce_audio_formats juce::juce_gui_basics)
+        target_compile_definitions(vitadaw_studio_timeline_smoke PRIVATE
+            JUCE_USE_FLAC=0 JUCE_USE_MP3AUDIOFORMAT=0 JUCE_USE_OGGVORBIS=0 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+    endif()
 
     add_executable(vitadaw_timeline_ui_foundation_tests
         tests/TimelineUiFoundationTests.cpp)

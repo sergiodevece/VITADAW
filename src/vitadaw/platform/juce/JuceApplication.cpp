@@ -197,7 +197,8 @@ private:
 // without opening audio devices or reading the user's project directory.
 JUCE_CREATE_APPLICATION_DEFINE(vitadaw::platform::juce_adapter::VitaDawJuceApplication)
 int main(int argc, char** argv) {
-    if (argc==2 && std::string_view(argv[1])=="--check-ui") {
+    const bool demo=argc==2&&std::string_view(argv[1])=="--studio-demo";
+    if (demo || (argc==2 && std::string_view(argv[1])=="--check-ui")) {
         using namespace vitadaw;
         try {
             juce::ScopedJuceInitialiser_GUI gui;
@@ -207,7 +208,8 @@ int main(int argc, char** argv) {
             const auto directory=juce::File::getSpecialLocation(juce::File::tempDirectory)
                 .getChildFile("VitaDAW-views-"+juce::Uuid{}.toString());
             const bool ok=directory.createDirectory().wasOk() &&
-                platform::juce_adapter::checkDesktopViews(dispatcher,app,directory);
+                (demo ? platform::juce_adapter::checkStudioDemo(dispatcher,app,directory) :
+                        platform::juce_adapter::checkDesktopViews(dispatcher,app,directory));
             std::cerr << (ok ? "PASS" : "FAIL") << " desktop views " << directory.getFullPathName() << std::endl;
             return ok ? 0 : 3;
         } catch (const std::exception& e) {

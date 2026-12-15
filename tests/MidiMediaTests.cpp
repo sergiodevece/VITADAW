@@ -60,6 +60,12 @@ void test(const std::filesystem::path& dir) {
     Notes read;
     ok(load(smf, read));
     expect(read == probe, "SMF 0 round trip");
+    const auto ctl = dir / "controls.mid";
+    const Controls expressive{{20, 64, 127, 16}, {123, 128, 12000, 16}, {15000, 64, 0, 16}};
+    ok(exportSmf(ctl, probe, map, expressive));
+    Controls restored;
+    ok(load(ctl, read, &restored));
+    expect(read == probe && restored == expressive, "SMF pitch wheel and sustain round trip");
     juce::FileInputStream stream{juce::File{smf.string()}};
     juce::MidiFile file;
     int type = -1;

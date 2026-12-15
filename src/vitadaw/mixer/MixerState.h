@@ -37,6 +37,7 @@ struct TrackMixState {
     Pan pan;
     bool muted{};
     bool solo{};
+    bool polarityInverted{};
     [[nodiscard]] bool isValid() const noexcept {
         return gain.isValid() && pan.isValid();
     }
@@ -77,6 +78,7 @@ struct PreparedTrackMixState {
     float stereoRight{1.0F};
     bool muted{};
     bool solo{};
+    bool polarityInverted{};
     [[nodiscard]] bool isValid() const noexcept {
         return std::isfinite(linearGain) && linearGain >= 0.0F &&
                linearGain <= maximumLinearGain &&
@@ -149,8 +151,9 @@ struct PreparedSendMixState {
 
 [[nodiscard]] inline PreparedTrackMixState prepare(
     const TrackMixState& state) noexcept {
-    return prepareLinear(state.gain.linear(), state.pan, state.muted,
-                         state.solo);
+    auto prepared=prepareLinear(state.gain.linear(), state.pan, state.muted, state.solo);
+    prepared.polarityInverted=state.polarityInverted;
+    return prepared;
 }
 
 [[nodiscard]] inline PreparedMasterMixState prepare(

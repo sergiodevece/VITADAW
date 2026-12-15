@@ -39,6 +39,9 @@ public:
 
     commands::CommandResult handle(const commands::Command& command) override;
     void synchroniseTransport() noexcept;
+    [[nodiscard]] bool liveEditingSupported() const noexcept {
+        return audioEngine_.supportsLiveGraphEdits();
+    }
     // Called by native shutdown before its audio adapter or this application is
     // destroyed. It is intentionally cancellation/recovery only: no model or
     // history commit may occur here.
@@ -56,6 +59,12 @@ public:
     [[nodiscard]] std::string_view undoLabel() const noexcept { return session_.history.undoLabel(); }
     [[nodiscard]] std::string_view redoLabel() const noexcept { return session_.history.redoLabel(); }
     void clearHistory() noexcept { session_.history.clearHistory(); }
+    // The Studio desktop opts in on construction. Raw command clients retain
+    // the original barrier contract until they opt in to gesture history.
+    void enableStudioMixHistory() noexcept { studioMixHistory_ = true; }
+    [[nodiscard]] bool studioMixHistoryEnabled() const noexcept { return studioMixHistory_; }
+    void beginMixGesture() noexcept { mixGesture_ = session_.history.revision() + 1; }
+    void endMixGesture() noexcept { mixGesture_ = 0; }
     [[nodiscard]] const ProjectSession& session() const noexcept { return session_; }
     [[nodiscard]] std::uint64_t timelineRevision() const noexcept {
         return session_.history.revision();
@@ -69,6 +78,7 @@ public:
     [[nodiscard]] bool loopEnabled() const noexcept { return session_.loopEnabled; }
     [[nodiscard]] bool metronomeEnabled() const noexcept { return session_.metronomeEnabled; }
     [[nodiscard]] audio::MetronomeLevelDb metronomeLevel() const noexcept { return session_.metronomeLevel; }
+    [[nodiscard]] audio::MidiPreviewBus* midiPreviewBus() noexcept { return audioEngine_.midiPreviewBus(); }
     [[nodiscard]] bool inputMonitoringEnabled() const noexcept {
         return inputMonitoringEnabled_;
     }
@@ -77,6 +87,7 @@ public:
     }
     [[nodiscard]] InputMonitoringReadModel inputMonitoringReadModel() const noexcept;
     [[nodiscard]] audio::DeviceLatencyReadModel deviceLatencyReadModel() const;
+    [[nodiscard]] audio::ListeningSlot* listeningSlot() noexcept { return audioEngine_.listeningSlot(); }
     [[nodiscard]] audio::AudioDeviceConfigurationReadModel audioDeviceConfiguration();
     [[nodiscard]] audio::AudioDeviceCapabilities audioDeviceCapabilities(
         const std::string& input, const std::string& output);
@@ -152,6 +163,8 @@ private:
 
     audio::IAudioEngineControl& audioEngine_;
     ProjectSession session_;
+    bool studioMixHistory_{};
+    std::uint64_t mixGesture_{};
     platform::files::IProjectFileIO& files_;
     transport::TransportState transport_;
     audio::PreparedAudibilityState audibility_;

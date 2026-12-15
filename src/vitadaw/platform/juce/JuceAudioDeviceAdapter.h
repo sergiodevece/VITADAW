@@ -1,9 +1,12 @@
 #pragma once
 
 #include "vitadaw/audio/AudioDeviceState.h"
+#include "vitadaw/audio/MidiPreviewBus.h"
 #include "vitadaw/audio/IAudioEngineControl.h"
 #include "vitadaw/audio/RecordingRecovery.h"
+#include "vitadaw/audio/AudioPreparationPolicy.h"
 #include "vitadaw/audio/RealtimeAudioEngine.h"
+#include "vitadaw/audio/MonitorPlayback.h"
 #include "vitadaw/platform/files/RecordingMediaIO.h"
 #if defined(VITADAW_RECORDING_SERVICE_DIAGNOSTICS)
 #include "vitadaw/platform/juce/RecordingServiceDiagnostics.h"
@@ -11,6 +14,7 @@
 
 #include <juce_audio_devices/juce_audio_devices.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -18,6 +22,7 @@
 #include <memory>
 #include <filesystem>
 #include <optional>
+#include <thread>
 
 namespace juce { class AudioFormatWriter; }
 
@@ -28,7 +33,7 @@ class JuceAudioDeviceAdapter final : public audio::IAudioEngineControl,
                                      private juce::ChangeListener {
 public:
     using StateChangedCallback = std::function<void(const audio::AudioDeviceState&)>;
-    static constexpr std::size_t preparationMemoryBudgetBytes = 512U * 1024U * 1024U;
+    static constexpr std::size_t preparationMemoryBudgetBytes = audio::residentAudioBudgetBytes;
     // Pathnames are not ownership. Capture identity at O_EXCL creation and
     // verify it again before destructive pathname operations.
     struct FileIdentity {
@@ -67,6 +72,7 @@ public:
     [[nodiscard]] const audio::AudioDeviceState& state() const noexcept;
     void setStateChangedCallback(StateChangedCallback callback);
     void clearStateChangedCallback() noexcept;
+    [[nodiscard]] audio::ListeningSlot* listeningSlot() noexcept override { return &listening_; }
 
     [[nodiscard]] audio::AudioFilePreparationResult prepareWav(
         const std::filesystem::path& file) override;
@@ -97,6 +103,7 @@ public:
     [[nodiscard]] bool commitPreparedProcessingPlan(
         audio::PreparedProcessingPlanChangePtr prepared,
         audio::AudioFileCommitAction modelCommit) noexcept override;
+    [[nodiscard]] bool supportsLiveGraphEdits() const noexcept override { return true; }
     [[nodiscard]] bool commitPreparedProcessingPlanPreservingTransport(
         audio::PreparedProcessingPlanChangePtr prepared,
         audio::AudioFileCommitAction modelCommit) noexcept override;
@@ -162,6 +169,7 @@ public:
     [[nodiscard]] audio::RealtimeTransportSnapshot transportSnapshot() const noexcept override;
     [[nodiscard]] audio::RealtimeTransportSnapshot projectedTransportSnapshot() noexcept override;
     [[nodiscard]] mixer::MeterSnapshot meterSnapshot() const noexcept override;
+    [[nodiscard]] audio::MidiPreviewBus* midiPreviewBus() noexcept override { return &midiPreview_; }
     [[nodiscard]] audio::RecordingPreflightResult prepareRecording(
         const audio::RecordingPreflightRequest&) override;
     [[nodiscard]] audio::AudioControlRequestResult tryRequestRecord(
@@ -183,7 +191,11 @@ private:
     std::string explicitInputDeviceName_;
     friend class PersistenceIntegrationAccess; // Hardware-free test harness only.
     friend class MonitoringIntegrationAccess; // Hardware-free lifecycle tests only.
+    friend class MidiEditorPreviewAccess; // Explicit opt-in JUCE test with synthetic audio callbacks.
     friend class AudioExportIntegrationAccess; // Hardware-free export tests only.
+    [[nodiscard]] std::optional<audio::AudioFilePreparationResult> readStudioTake(
+        const std::filesystem::path&, std::size_t, const media::MediaFingerprint*,
+        std::shared_ptr<float[]> adoptMono = {}, std::size_t adoptFrames = 0);
     [[nodiscard]] audio::AudioFilePreparationResult decodeWav(
         const std::filesystem::path&, std::size_t, const media::MediaFingerprint*);
     void audioDeviceIOCallbackWithContext(
@@ -291,6 +303,7 @@ private:
         std::unique_ptr<PreparedProject>& candidate,
         audio::AudioFileCommitAction modelCommit,
         bool preserveTransport = false) noexcept;
+    void reclaimAcknowledgedProjects() noexcept;
     [[nodiscard]] std::size_t preparedBytes() const noexcept;
 
     juce::AudioDeviceManager deviceManager_;
@@ -298,12 +311,19 @@ private:
     audio::DeviceLatencyReadModel deviceLatencyReadModel_;
     audio::LoopbackLatencyReadModel loopbackLatencyReadModel_;
     StateChangedCallback stateChangedCallback_;
+    struct RetiredProject {
+        std::uint64_t ticket{};
+        std::unique_ptr<PreparedProject> project;
+    };
+    std::array<RetiredProject, audio::RealtimeAudioEngine::livePlanCapacity> retiredProjects_;
     std::unique_ptr<PreparedProject> preparedProject_;
     std::unique_ptr<audio::PreparedTemporalContext> preparedTemporalContext_;
     audio::RealtimeAudioEngine realtimeEngine_;
+    audio::ListeningSlot listening_;
     audio::RealtimeLoopbackProbe loopbackProbe_;
     timeline::SampleRate projectSampleRate_;
     timeline::SampleRate deviceSampleRate_;
+    audio::MidiPreviewBus midiPreview_;
     // Installed only after a successful quiescent Core reprepare. Polling
     // treats both fields as a single certified device/engine configuration.
     timeline::SampleRate certifiedDeviceSampleRate_;
@@ -327,7 +347,16 @@ private:
     std::optional<FileIdentity> recordingPublishedIdentity_;
     audio::RecordingSessionId nextRecordingSession_{1};
     std::uint64_t nextRecordingTemporaryNonce_{1};
-    bool recordingWriterFailed_{};
+    // Owned by the control thread. Only this worker drains the capture ring,
+    // from preflight to join. No notification or wait on the audio thread.
+    void runRecordingWriter(audio::RecordingSessionId, std::uint64_t checkpointFrames) noexcept;
+    void finishRecordingWriter() noexcept;
+    std::thread recordingWorker_;
+    std::atomic<bool> recordingWorkerFinish_{};
+    std::atomic<const char*> recordingWriterError_{};
+    std::uint64_t recordingWrittenFrames_{}; // read by control only after join
+    // Deterministic consumer outage in hardware-free overflow tests.
+    bool stallRecordingWorkerForTest_{};
     // Last observed progress of the active take: its session, its phase
     // (prepared until the first callback begins it), its accepted-frame count,
     // and when that combination was first seen. Message thread only; re-armed
@@ -339,7 +368,6 @@ private:
         std::chrono::steady_clock::time_point progressObserved{};
     };
     RecordingCallbackWatchdog recordingCallbackWatchdog_;
-    std::string recordingWriterError_;
     std::string recordingRecoverySessionId_;
     std::filesystem::path recordingRecoveryDirectory_;
     bool recordingRecoveryMetadataAvailable_{};

@@ -86,7 +86,13 @@ tracks::TrackId ProjectState::duplicateAudioTrack(tracks::TrackId source) {
     auto copy = captureTrackHistoryState(source);
     if (!copy || tracks_.size() >= maximumTracks) return {};
     auto& track = copy->track;
+    if (track.midiRegion) track.midiRegion->liveGrant = 0;
     auto& inserts = track.inserts.processors;
+    for (auto& slot : inserts) {
+        if (slot.type.identifier == processors::externalEffectType &&
+            !processors::captureExternalEffectState(slot)) return {};
+        slot.externalPermit.reset();
+    }
     std::size_t clips = track.clips.size();
     std::size_t processors = inserts.size() + masterInserts_.processors.size();
     for (const auto& current : tracks_) {
@@ -475,6 +481,38 @@ processors::ProcessorInstanceId ProjectState::addProcessor(
     return id;
 }
 
+processors::ProcessorInstanceId ProjectState::appendProcessor(
+    const processors::InsertTarget& target, processors::ProcessorState state) {
+    if (state.type.identifier==processors::externalEffectType &&
+        !processors::validExternalEffectState(state)) return {};
+    const auto id=addProcessor(target,state.type);
+    auto* chain=findProcessorChain(id);
+    state.id=id;
+    chain->processors.back()=std::move(state);
+    return id;
+}
+
+bool ProjectState::restoreExternalProcessor(const processors::ProcessorState& replacement) {
+    auto* chain=findProcessorChain(replacement.id);
+    if (!chain || !processors::validExternalEffectState(replacement)) return false;
+    for (auto& slot : chain->processors) {
+        if (slot.id != replacement.id || !processors::validExternalEffectState(slot)) continue;
+        const auto a=processors::externalEffectData(slot), b=processors::externalEffectData(replacement);
+        if (a.format!=b.format || a.identity!=b.identity) return false;
+        slot=replacement;
+        return true;
+    }
+    return false;
+}
+
+bool ProjectState::setMidiRegion(tracks::TrackId id, std::optional<midi::Region> value) {
+    auto* track=findTrackMutable(id);
+    if (!track || (value && (track->layout!=media::AudioChannelLayout::stereo ||
+        !track->clips.empty() || !value->valid()))) return false;
+    track->midiRegion=std::move(value);
+    return true;
+}
+
 bool ProjectState::removeProcessor(
     processors::ProcessorInstanceId processor) noexcept {
     auto* chain = findProcessorChain(processor);
@@ -582,6 +620,8 @@ bool ProjectState::setMasterMix(mixer::MasterMixState state) noexcept {
 timeline::ProjectFrameCount ProjectState::duration() const noexcept {
     std::int64_t exclusiveEnd{};
     for (const auto& track : tracks_) {
+        if (track.midiRegion)
+            exclusiveEnd=std::max(exclusiveEnd,track.midiRegion->duration(musicalTime_,sampleRate()).value);
         for (const auto& clip : track.clips) {
             const auto end = timeline::checkedExclusiveProjectEnd(clip.projectStart, clip.duration);
             if (!end) return {std::numeric_limits<std::int64_t>::max()};
@@ -596,7 +636,7 @@ bool ProjectState::validateClip(
     timeline::ProjectFramePosition projectStart,
     timeline::ProjectFrameDuration duration,
     timeline::SourceFramePosition sourceOffset) const noexcept {
-    if (track.layout != source.layout ||
+    if (track.midiRegion || track.layout != source.layout ||
         !timeline::isSupportedProjectFramePosition(projectStart) ||
         !std::isfinite(duration.value) || duration.value <= 0.0 ||
         !std::isfinite(sourceOffset.value) || sourceOffset.value < 0.0 ||

@@ -19,6 +19,11 @@
 
 namespace vitadaw::commands {
 
+struct SetTrackIdentity {
+    tracks::TrackId track;
+    std::string name;
+    std::uint8_t colour{};
+};
 struct AddAudioTrack {
     std::string name{};
     media::AudioChannelLayout layout{media::AudioChannelLayout::mono};
@@ -183,10 +188,16 @@ struct SetTrackAutomation {
     mixer::GainDb gain;
     mixer::Pan pan;
     bool clear{};
+    // Explicit, validated replacement of both lanes in one undoable edit.
+    std::optional<mixer::TrackAutomation> envelope{};
 };
 struct SetTrackGain { tracks::TrackId track; mixer::GainDb gain; };
 struct SetTrackPan { tracks::TrackId track; mixer::Pan pan; };
 struct SetTrackMute { tracks::TrackId track; bool muted{}; };
+struct SetTrackPolarity { tracks::TrackId track; bool inverted{}; };
+struct SetMidiRegion { tracks::TrackId track; std::optional<midi::Region> region; };
+struct CopyProcessor { processors::ProcessorInstanceId source; processors::InsertTarget target; };
+struct PutExternalEffect { processors::InsertTarget target; processors::ProcessorState state; };
 struct SetTrackSolo { tracks::TrackId track; bool solo{}; };
 struct SetMasterGain { mixer::GainDb gain; };
 struct SetBusGain { routing::BusId bus; mixer::GainDb gain; };
@@ -245,7 +256,7 @@ using Command = std::variant<AddAudioTrack, DeleteAudioTrack, ReorderAudioTrack,
                              AddBus, LoadAudioFile,
                              ImportAudioToTrack, ImportAudioFile,
                              AddClip, EditRegionGain, RemoveClip,
-                             RemoveSource, MoveClip, DuplicateClip, SplitClip,
+                             RemoveSource, MoveClip, DuplicateClip, SplitClip, SetTrackIdentity,
                              TrimClipLeft, TrimClipRight, DeleteClip,
                              MoveClips, DeleteClips, DuplicateClips,
                              AddTempoChange, MoveTempoChange, SetTempo, RemoveTempoChange,
@@ -260,7 +271,7 @@ using Command = std::variant<AddAudioTrack, DeleteAudioTrack, ReorderAudioTrack,
                              Play, Pause, Stop, SeekToProjectFrame, EditMarker, GoToStart,
                              GoToEnd, Undo, Redo, SaveProject, SaveProjectAs, LoadProject,
                              SetTrackGain, SetTrackPan, SetTrackMute,
-                             SetTrackSolo, SetMasterGain,
+                             SetTrackSolo, SetTrackPolarity, SetMidiRegion, CopyProcessor, PutExternalEffect, SetMasterGain,
                              SetBusGain, SetBusPan, SetBusMute, SetBusSolo,
                              SetTrackOutputDestination,
                              SetBusOutputDestination, AddTrackSend, AddBusSend,

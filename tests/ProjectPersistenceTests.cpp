@@ -242,9 +242,95 @@ void codecTests() {
         auto result=deserializeProject(input); if(result.result.code!=code)std::cerr<<codeName(result.result.code)<<" expected "<<codeName(code)<<'\n';
         check(result.result.code==code && !result.project, "corruption rejected explicitly");
     };
+    {
+        auto doc = p.documentData();
+        doc.tracks[0].clips[0].envelope = {500, 10, 100, 100, 0.5F, 0.25F};
+        doc.tracks[0].mix.polarityInverted = true;
+        doc.tracks[0].colour = 2;
+        doc.tracks[0].automation = mixer::TrackAutomation{{120}, {-6}, {0}};
+        doc.markers.push_back({{12}, "Intro"});
+        midi::Region midi;
+        midi.notes.push_back({0, 1000, 64, 100, 1});
+        doc.tracks[1].midiRegion = midi;
+        auto model = project::ProjectState::fromDocumentData(doc);
+        check(bool(model), "mixed v4 and v5 state accepted");
+        const auto mixed = encode(*model);
+        auto parsed = nlohmann::json::parse(mixed);
+        auto reopened = deserializeProject(mixed);
+        check(parsed.at("schemaVersion") == 5 && reopened.project &&
+              encode(*reopened.project) == mixed, "v5 preserves markers, automation, colour and envelopes");
+        auto bad = parsed;
+        bad["schemaVersion"] = 4;
+        reject(bad.dump(), PersistenceCode::schemaValidationFailed);
+        bad = parsed;
+        bad["tracks"][0]["mix"]["polarityInverted"] = "true";
+        reject(bad.dump(), PersistenceCode::schemaValidationFailed);
+        bad = parsed;
+        bad["tracks"][1]["midiRegion"]["liveGrant"] = 1;
+        reject(bad.dump(), PersistenceCode::schemaValidationFailed);
+        bad = parsed;
+        bad["tracks"][1]["midiRegion"]["notes"][0][3] = 128;
+        reject(bad.dump(), PersistenceCode::schemaValidationFailed);
+        bad = parsed;
+        bad["tracks"][1]["layout"] = "mono";
+        reject(bad.dump(), PersistenceCode::semanticValidationFailed);
+        doc.tracks[0].midiRegion = midi;
+        check(!project::ProjectState::fromDocumentData(doc), "reject hybrid MIDI and clip tracks");
+    }
+    {
+        project::ProjectState model{timeline::SampleRate{48000}};
+        const auto t = model.addAudioTrack("FX", media::AudioChannelLayout::stereo);
+        processors::ProcessorState ext;
+        ext.type.identifier = processors::externalEffectType;
+        const std::vector<std::uint8_t> bytes(3000, 0xf0);
+        ext.serializedState = processors::packExternalEffect("VST3", "QA", "qa", bytes);
+        ext.parameters = {{{1}, 0.25F}};
+        check(model.appendProcessor(t, ext).isValid(), "append v5 external");
+        const auto parsed = nlohmann::json::parse(encode(model));
+        const auto mutate = [&](std::string field, nlohmann::json value, PersistenceCode error) {
+            auto bad = parsed;
+            bad["tracks"][0]["inserts"][0][field] = std::move(value);
+            reject(bad.dump(), error);
+        };
+        mutate("externalPermit", true, PersistenceCode::schemaValidationFailed);
+        mutate("serializedState", nlohmann::json::array({"ff","22"}), PersistenceCode::schemaValidationFailed);
+        mutate("serializedState", nlohmann::json::array({"xyz"}), PersistenceCode::schemaValidationFailed);
+        mutate("serializedState", nlohmann::json::array({"faGG"}), PersistenceCode::schemaValidationFailed);
+        mutate("serializedState", nlohmann::json::array({"0000"}), PersistenceCode::semanticValidationFailed);
+        auto bad = parsed;
+        bad["tracks"][0]["inserts"][0]["parameters"][0]["value"] = 1.5;
+        reject(bad.dump(), PersistenceCode::semanticValidationFailed);
+        bad = parsed;
+        bad["schemaVersion"] = 4;
+        reject(bad.dump(), PersistenceCode::processorUnavailable);
+    }
+    {
+        project::ProjectState model{timeline::SampleRate{48000}};
+        for (int count = 1; count <= 128; ++count) {
+            check(model.addBus("Bus").isValid(), "add bus");
+            if (count != 64 && count != 65 && count != 128) continue;
+            const auto bytes = encode(model);
+            auto parsed = nlohmann::json::parse(bytes);
+            auto result = deserializeProject(bytes);
+            check(parsed.at("schemaVersion") == (count == 64 ? 3 : 5) && result.project &&
+                  result.project->routing().buses().size() == static_cast<std::size_t>(count) &&
+                  encode(*result.project) == bytes, "bus capacity and version round trip");
+            if (count == 65) {
+                parsed["schemaVersion"] = 4;
+                reject(parsed.dump(), PersistenceCode::capacityExceeded);
+            }
+            if (count == 128) {
+                const auto extra = parsed.at("buses").at(0);
+                parsed["buses"].push_back(extra);
+                reject(parsed.dump(), PersistenceCode::capacityExceeded);
+            }
+        }
+    }
     reject(original.substr(0, original.size()/2), PersistenceCode::parseError);
     reject(changed(original,"VitaDAWProject","WrongProject"), PersistenceCode::schemaValidationFailed);
-    reject(changed(original,"\"schemaVersion\": 3","\"schemaVersion\": 5"), PersistenceCode::unsupportedSchema);
+    reject(changed(original, "\"schemaVersion\": 3",
+                   "\"schemaVersion\": " + std::to_string(ProjectDocument::currentSchemaVersion + 1)),
+           PersistenceCode::unsupportedSchema);
     reject(changed(original,"\"schemaVersion\": 3","\"schemaVersion\": 3,\"schemaVersion\":3"), PersistenceCode::schemaValidationFailed);
     reject(changed(original,"\"schemaVersion\": 3","\"schemaVersion\": 3,\"futureField\":true"), PersistenceCode::schemaValidationFailed);
     reject(changed(original,"\"id\": \"1\"","\"id\": \"01\""), PersistenceCode::schemaValidationFailed);
@@ -502,6 +588,11 @@ void projectSafetyTests() {
     check(!schedule.due(t + 250s, true, 2, Phase::idle, Playback::stopped) &&
           !schedule.due(t + 251s, true, 3, Phase::idle, Playback::stopped) &&
           !schedule.due(t + 311s, false, 3, Phase::idle, Playback::stopped), "skip unchanged and clean");
+    schedule.saved(3, 12);
+    check(!schedule.due(t + 320s, true, 3, Phase::idle, Playback::stopped, 12) &&
+          !schedule.due(t + 325s, true, 3, Phase::idle, Playback::stopped, 13) &&
+          schedule.due(t + 386s, true, 3, Phase::idle, Playback::stopped, 13),
+          "native editor alone reschedules recovery with unchanged timeline");
 
     Files f;
     const auto original = encode(complex());

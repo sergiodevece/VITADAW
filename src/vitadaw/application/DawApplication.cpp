@@ -1,5 +1,7 @@
 #include "vitadaw/application/DawApplication.h"
 #include "vitadaw/processors/GainProcessor.h"
+#include "vitadaw/midi/MidiInstrument.h"
+#include "vitadaw/audio/MidiPreviewBus.h"
 #include "vitadaw/processors/AudioPro.h"
 
 #include <exception>
@@ -174,6 +176,7 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                     CommandError::invalidState};
         }
         if (recordingBusy() &&
+            !std::holds_alternative<SetTrackPolarity>(command) &&
             !std::holds_alternative<Stop>(command) &&
             !std::holds_alternative<Record>(command) &&
             !std::holds_alternative<CancelRecording>(command) &&
@@ -193,6 +196,9 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                 if (transport_.playback != transport::PlaybackState::stopped)
                     return {CommandStatus::rejected, "Stop before changing record arm",
                             CommandError::transportMustBeStopped};
+                const auto* source = session_.project.findTrack(value.track);
+                if (value.armed && source && source->midiRegion)
+                    return {CommandStatus::rejected, "Use MIDI Record on an instrument", CommandError::invalidState};
                 if (value.secondary) {
                     if (!value.armed) {
                         if (session_.secondArmedTrack == value.track) session_.secondArmedTrack.reset();
@@ -340,15 +346,49 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                     return {CommandStatus::rejected, "No active recording to cancel",
                             CommandError::invalidState};
                 return {CommandStatus::accepted, "Recording cancellation scheduled"};
+            } else if constexpr (std::is_same_v<T, SetMidiRegion>) {
+                const auto adding = !value.track.isValid();
+                if (adding && !value.region)
+                    return {CommandStatus::rejected, "An instrument requires a region", CommandError::validationFailed};
+                auto candidate = session_.project;
+                const auto id = adding
+                    ? candidate.addAudioTrack("Instrument", media::AudioChannelLayout::stereo)
+                    : value.track;
+                const auto* current = session_.project.findTrack(id);
+                if ((!adding && !current) || !candidate.setMidiRegion(id, value.region))
+                    return {CommandStatus::rejected, "Check MIDI data and destination", CommandError::validationFailed};
+                history::UndoableOperation operation;
+                if (adding) {
+                    auto state = candidate.captureTrackHistoryState(id);
+                    if (!state) return {CommandStatus::rejected, "Instrument unavailable", CommandError::preparationFailed};
+                    operation.payload = history::AddAudioTrack{
+                        std::make_shared<const project::ProjectState::TrackHistoryState>(std::move(*state))};
+                } else {
+                    if (current->midiRegion == value.region)
+                        return {CommandStatus::accepted, "MIDI unchanged"};
+                    operation.payload = history::MidiEdit{id, current->midiRegion, value.region};
+                }
+                auto pending = session_.history.stage(std::move(operation));
+                if (!pending)
+                    return {CommandStatus::rejected, "MIDI history limit reached", CommandError::historyCapacityExceeded};
+                auto result = commitStructuralProject(std::move(candidate), "MIDI applied", &*pending);
+                if (result.status == CommandStatus::accepted) session_.reconcileArming();
+                return result;
             } else if constexpr (std::is_same_v<T, SetTrackAutomation>) {
-                if (transport_.playback != transport::PlaybackState::stopped)
+                if (!liveEditingSupported() && transport_.playback != transport::PlaybackState::stopped)
                     return {CommandStatus::rejected, "Stop before editing automation",
                             CommandError::transportMustBeStopped};
                 const auto* track = session_.project.findTrack(value.track);
                 if (!track)
                     return {CommandStatus::rejected, "Select a track", CommandError::trackNotFound};
                 std::optional<mixer::TrackAutomation> next;
-                if (!value.clear) {
+                if (value.envelope) {
+                    if (value.clear || !value.envelope->hasPoints() || !value.envelope->isValid())
+                        return {CommandStatus::rejected, "Invalid automation points", CommandError::validationFailed};
+                    next = value.envelope;
+                } else if (!value.clear) {
+                    if (track->automation && track->automation->hasPoints())
+                        return {CommandStatus::rejected, "Edit the points in Automation", CommandError::invalidState};
                     if (!preparedLoopView_ || !value.gain.isValid() || !value.pan.isValid())
                         return {CommandStatus::rejected, "Apply a locator range and select valid gain and pan",
                                 CommandError::validationFailed};
@@ -368,7 +408,7 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                 return commitStructuralProject(std::move(candidate),
                     value.clear ? "Track automation cleared" : "Track automation applied", &*pending);
             } else if constexpr (std::is_same_v<T, EditMarker>) {
-                if (transport_.playback != transport::PlaybackState::stopped)
+                if (!liveEditingSupported() && transport_.playback != transport::PlaybackState::stopped)
                     return {CommandStatus::rejected, "Stop before changing markers",
                             CommandError::transportMustBeStopped};
                 if (!value.remove && session_.project.markers().size() >= timeline::maximumMarkers)
@@ -394,8 +434,31 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                 return persistenceCommand(command);
             } else if constexpr (std::is_same_v<T, Undo> || std::is_same_v<T, Redo>) {
                 return traverseHistory(std::is_same_v<T, Redo>);
+            } else if constexpr (std::is_same_v<T, SetTrackIdentity>) {
+                const auto* track = session_.project.findTrack(value.track);
+                if (!track) return {CommandStatus::rejected, "Track no longer available",
+                                    CommandError::trackNotFound};
+                if (value.colour > 8 || (track->name != value.name &&
+                    !timeline::validDisplayName(value.name, 4096)))
+                    return {CommandStatus::rejected, "Choose a name and a valid track colour",
+                            CommandError::validationFailed};
+                if (track->name == value.name && track->colour == value.colour)
+                    return {CommandStatus::accepted, "Track unchanged"};
+                history::UndoableOperation op{history::TrackIdentityEdit{
+                    value.track, track->name, value.name, track->colour, value.colour}};
+                auto candidate = session_.project;
+                if (!op.apply(candidate, true))
+                    return {CommandStatus::rejected, "Track identity mismatch", CommandError::historyInvalid};
+                auto pending = session_.history.stage(std::move(op));
+                if (!pending) return {CommandStatus::rejected, "History capacity exceeded",
+                                      CommandError::historyCapacityExceeded};
+                CommandResult result{CommandStatus::accepted, "Track updated"};
+                // Metadata is never consumed by the callback or the prepared plan.
+                session_.project.swap(candidate);
+                session_.history.commit(std::move(*pending));
+                return result;
             } else if constexpr (std::is_same_v<T, ReorderAudioTrack>) {
-                if (transport_.playback != transport::PlaybackState::stopped)
+                if (!liveEditingSupported() && transport_.playback != transport::PlaybackState::stopped)
                     return {CommandStatus::rejected, "Stop before reordering tracks",
                             CommandError::transportMustBeStopped};
                 auto candidate = session_.project;
@@ -420,7 +483,7 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                     std::move(candidate), "Audio track reordered", &*pending);
             } else if constexpr (std::is_same_v<T, AddAudioTrack> ||
                                  std::is_same_v<T, DeleteAudioTrack>) {
-                if (transport_.playback != transport::PlaybackState::stopped)
+                if (!liveEditingSupported() && transport_.playback != transport::PlaybackState::stopped)
                     return {CommandStatus::rejected, "Stop before changing tracks",
                             CommandError::transportMustBeStopped};
                 if (!session_.history.canCreateState())
@@ -474,7 +537,7 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                 if (result.status == CommandStatus::accepted) session_.reconcileArming();
                 return result;
             } else if constexpr (std::is_same_v<T, EditRegionGain>) {
-                if (transport_.playback != transport::PlaybackState::stopped)
+                if (!liveEditingSupported() && transport_.playback != transport::PlaybackState::stopped)
                     return {CommandStatus::rejected, "Stop before changing fades",CommandError::transportMustBeStopped};
                 using Mode = EditRegionGain::Mode;
                 const bool pair = value.mode == Mode::crossfade;
@@ -531,7 +594,7 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
             } else if constexpr (std::is_same_v<T, MoveClips> ||
                                  std::is_same_v<T, DeleteClips> ||
                                  std::is_same_v<T, DuplicateClips>) {
-                if (transport_.playback == transport::PlaybackState::playing)
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing)
                     return {CommandStatus::rejected, "Stop before editing history",
                             CommandError::transportMustBeStopped};
                 if (value.clips.empty())
@@ -573,7 +636,7 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                                  std::is_same_v<T, TrimClipLeft> ||
                                  std::is_same_v<T, TrimClipRight> ||
                                  std::is_same_v<T, DeleteClip>) {
-                if (transport_.playback == transport::PlaybackState::playing)
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing)
                     return {CommandStatus::rejected, "Stop before editing history",
                             CommandError::transportMustBeStopped};
                 const auto* original = session_.project.findClip(value.clip);
@@ -585,7 +648,7 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                 if constexpr (std::is_same_v<T, MoveClip>) {
                     if (value.targetTrack.isValid()) targetTrack = value.targetTrack;
                     if (targetTrack != trackId &&
-                        transport_.playback != transport::PlaybackState::stopped)
+                        !liveEditingSupported() && transport_.playback != transport::PlaybackState::stopped)
                         return {CommandStatus::rejected,
                                 "Stop before moving a clip between tracks",
                                 CommandError::transportMustBeStopped};
@@ -666,7 +729,9 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
 
 commands::CommandResult DawApplication::traverseHistory(bool forward) {
     using namespace commands;
-    if (transport_.playback == transport::PlaybackState::playing)
+    // A keyboard undo/redo can arrive before the current slider releases focus.
+    endMixGesture();
+    if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing)
         return {CommandStatus::rejected, "Stop before Undo/Redo", CommandError::transportMustBeStopped};
     const auto* entry = forward ? session_.history.redoEntry() : session_.history.undoEntry();
     if (!entry) return {CommandStatus::rejected, "No history entry",
@@ -685,8 +750,11 @@ commands::CommandResult DawApplication::traverseHistory(bool forward) {
     auto candidate = session_.project;
     if (!entry->operation.apply(candidate, forward))
         return {CommandStatus::rejected, "History entities diverged", CommandError::historyInvalid};
-    if (std::holds_alternative<history::MarkerEdit>(entry->operation.payload)) {
-        CommandResult result{CommandStatus::accepted, forward ? "Marker redone" : "Marker undone"};
+    const bool identity = std::holds_alternative<history::TrackIdentityEdit>(entry->operation.payload);
+    if (identity || std::holds_alternative<history::MarkerEdit>(entry->operation.payload)) {
+        CommandResult result{CommandStatus::accepted, identity
+            ? (forward ? "Track identity redone" : "Track identity undone")
+            : (forward ? "Marker redone" : "Marker undone")};
         session_.project.swap(candidate);
         if (forward) session_.history.commitRedo();
         else session_.history.commitUndo();
@@ -708,18 +776,67 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
     // Allocate diagnostics before any lightweight parameter publication.
     commands::CommandResult parameterSuccess{commands::CommandStatus::accepted,
                                                "Parameter updated"};
+    // Stage all storage on the control thread before publishing to the RT queue.
+    // Failed publication never consumes Undo, Redo or a state token.
+    std::optional<history::UndoManager::PendingAppend> pendingMix;
+    auto stageMix = [&](auto target, auto before, auto after) {
+        if (!studioMixHistory_) return true;
+        pendingMix = session_.history.stageMix(
+            {mixGesture_, command.index(), history::MixDelta{target, before, after}},
+            session_.savedStateToken);
+        return pendingMix.has_value();
+    };
+    auto commitMix = [&]() noexcept {
+        if (pendingMix) session_.history.commit(std::move(*pendingMix));
+        else session_.history.commitBarrier();
+    };
+    auto commitMixer = [&](project::ProjectState&& candidate, std::string message, bool inserts = false)
+        -> commands::CommandResult {
+        if (!studioMixHistory_)
+            return commitStructuralProject(std::move(candidate), std::move(message));
+        const auto& prior = session_.project;
+        history::UndoableOperation operation;
+        if (inserts) {
+            history::InsertHistory edit;
+            const auto compare = [&](processors::InsertTarget target, const auto& before, const auto& after) {
+                if (before == after) return;
+                if (edit) throw std::logic_error("Expected a single insert chain edit");
+                edit = std::make_shared<const history::InsertEdit>(
+                    history::InsertEdit{target,before,after});
+            };
+            for (const auto& track : prior.tracks())
+                compare(track.id,track.inserts,candidate.findTrack(track.id)->inserts);
+            for (const auto& bus : prior.routing().buses())
+                compare(bus.id,bus.inserts,candidate.findBus(bus.id)->inserts);
+            compare(processors::MasterTarget{},prior.masterInserts(),candidate.masterInserts());
+            if (!edit) return {commands::CommandStatus::accepted,"Insert order unchanged"};
+            operation.payload = std::move(edit);
+        } else {
+            const auto& before = prior.routing();
+            const auto& after = candidate.routing();
+            if (before.sends() == after.sends() && before.trackRoutes() == after.trackRoutes() &&
+                before.buses() == after.buses())
+                return {commands::CommandStatus::accepted,"Routing unchanged"};
+            operation.payload = std::make_shared<const history::RoutingEdit>(
+                history::RoutingEdit{before.documentData(),after.documentData()});
+        }
+        auto pending = session_.history.stage(std::move(operation));
+        if (!pending) return {commands::CommandStatus::rejected, "Mix history capacity exceeded",
+                              commands::CommandError::historyCapacityExceeded};
+        return commitStructuralProject(std::move(candidate),std::move(message),&*pending);
+    };
     return std::visit(
-        [this, &parameterSuccess](const auto& value) -> commands::CommandResult {
+        [this, &parameterSuccess, &stageMix, &commitMix, &commitMixer](const auto& value) -> commands::CommandResult {
             using T = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<T, commands::AddBus>) {
-                if (transport_.playback == transport::PlaybackState::playing) {
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing) {
                     return {commands::CommandStatus::rejected,
                             "Routing cannot change during playback"};
                 }
                 try {
                     auto candidate = session_.project;
                     const auto id = candidate.addBus(value.name);
-                    return commitStructuralProject(
+                    return commitMixer(
                         std::move(candidate),
                         "Added stereo bus " + std::to_string(id.value));
                 } catch (const std::bad_alloc&) {
@@ -730,7 +847,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                             "Stereo bus could not be added"};
                 }
             } else if constexpr (std::is_same_v<T, commands::AddTrackSend>) {
-                if (transport_.playback == transport::PlaybackState::playing) {
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing) {
                     return {commands::CommandStatus::rejected,
                             "Routing cannot change during playback"};
                 }
@@ -744,7 +861,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                     const auto id = candidate.addSend(
                         value.track, value.destination, value.tapPoint,
                         mixer::SendMixState{value.level, false});
-                    return commitStructuralProject(
+                    return commitMixer(
                         std::move(candidate),
                         "Added track send " + std::to_string(id.value));
                 } catch (const std::bad_alloc&) {
@@ -755,7 +872,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                             "Track send could not be added"};
                 }
             } else if constexpr (std::is_same_v<T, commands::AddBusSend>) {
-                if (transport_.playback == transport::PlaybackState::playing) {
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing) {
                     return {commands::CommandStatus::rejected,
                             "Routing cannot change during playback"};
                 }
@@ -769,7 +886,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                     const auto id = candidate.addSend(
                         value.bus, value.destination, value.tapPoint,
                         mixer::SendMixState{value.level, false});
-                    return commitStructuralProject(
+                    return commitMixer(
                         std::move(candidate),
                         "Added bus send " + std::to_string(id.value));
                 } catch (const std::bad_alloc&) {
@@ -780,7 +897,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                             "Bus send could not be added"};
                 }
             } else if constexpr (std::is_same_v<T, commands::SetSendRoute>) {
-                if (transport_.playback == transport::PlaybackState::playing) {
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing) {
                     return {commands::CommandStatus::rejected,
                             "Routing cannot change during playback"};
                 }
@@ -791,7 +908,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                         return {commands::CommandStatus::rejected,
                                 "Invalid send route"};
                     }
-                    return commitStructuralProject(std::move(candidate),
+                    return commitMixer(std::move(candidate),
                                                    "Updated send route");
                 } catch (const std::bad_alloc&) {
                     return {commands::CommandStatus::rejected,
@@ -801,7 +918,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                             "Send route could not be updated"};
                 }
             } else if constexpr (std::is_same_v<T, commands::RemoveSend>) {
-                if (transport_.playback == transport::PlaybackState::playing) {
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing) {
                     return {commands::CommandStatus::rejected,
                             "Routing cannot change during playback"};
                 }
@@ -811,7 +928,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                         return {commands::CommandStatus::rejected,
                                 "Send does not exist"};
                     }
-                    return commitStructuralProject(std::move(candidate),
+                    return commitMixer(std::move(candidate),
                                                    "Removed send");
                 } catch (const std::bad_alloc&) {
                     return {commands::CommandStatus::rejected,
@@ -823,7 +940,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
             } else if constexpr (std::is_same_v<T, commands::LoadAudioFile> ||
                                  std::is_same_v<T, commands::ImportAudioToTrack> ||
                                  std::is_same_v<T, commands::ImportAudioFile>) {
-                if (transport_.playback == transport::PlaybackState::playing) {
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing) {
                     return {commands::CommandStatus::rejected,
                             "Clips cannot change during playback",
                             commands::CommandError::transportMustBeStopped};
@@ -861,6 +978,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                 std::optional<project::ProjectState> candidate;
                 project::ProjectState::ImportedAudio imported;
                 std::string successMessage;
+                std::optional<history::UndoManager::PendingAppend> historyEdit;
                 try {
                     const auto metadata = preparation.prepared->metadata;
                     const auto layout = metadata.channelCount == 1
@@ -868,11 +986,19 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                                             : media::AudioChannelLayout::stereo;
                     candidate.emplace(session_.project);
                     tracks::TrackId target;
+                    history::TrackHistoryStatePtr newTrack;
                     if constexpr (std::is_same_v<T, commands::ImportAudioFile>) {
                         if (candidate->tracks().empty() || value.newTrack) {
                             auto name = value.file.stem().string();
                             if (name.empty()) name = "Audio Track";
                             target = candidate->addAudioTrack(std::move(name), layout);
+                            if (studioMixHistory_) {
+                                auto state = candidate->captureTrackHistoryState(target);
+                                if (!state)
+                                    return {commands::CommandStatus::rejected, "Cannot retain imported track"};
+                                newTrack = std::make_shared<const project::ProjectState::TrackHistoryState>(
+                                    std::move(*state));
+                            }
                         } else {
                             return {commands::CommandStatus::rejected,
                                     "Choose an existing audio track as the import target",
@@ -902,6 +1028,17 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                             return timeline::ProjectFramePosition{0};
                         }());
 
+                    if (studioMixHistory_) {
+                        const auto* source = candidate->findSource(imported.source);
+                        const auto* clip = candidate->findClip(imported.clip);
+                        if (!source || !clip || !source->media.fingerprint)
+                            return {commands::CommandStatus::rejected,
+                                    "Cannot import without a verified source", commands::CommandError::preparationFailed};
+                        history::RecordAudio edit{{target,*source,*clip}, {}, true, std::move(newTrack)};
+                        historyEdit = session_.history.stage(history::UndoableOperation{std::move(edit)});
+                        if (!historyEdit) return {commands::CommandStatus::rejected,
+                            "Import exceeds history capacity", commands::CommandError::historyCapacityExceeded};
+                    }
                     std::ostringstream message;
                     message << "Loaded track " << target.value
                             << ": " << value.file.filename().string() << " | "
@@ -961,13 +1098,21 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                             std::move(planPreparation.errorMessage),
                             commands::CommandError::preparationFailed};
                 }
+                // Construct a possible diagnostic before the final commit so
+                // allocation failure can never report rejection after import.
+                if (!waveformDiagnostic.empty())
+                    successMessage += " | Waveform unavailable: " + waveformDiagnostic;
                 struct CommitContext {
                     DawApplication* application;
                     project::ProjectState* candidate;
                     audio::PreparedAudibilityState audibility;
                     waveform::WaveformCache* waveforms;
+                    history::UndoManager::PendingAppend* pending;
+                    bool preserve;
                 } commitContext{this, &*candidate,
-                                resolveAudibility(*candidate), &candidateWaveforms};
+                                resolveAudibility(*candidate), &candidateWaveforms,
+                                historyEdit ? &*historyEdit : nullptr,
+                                liveEditingSupported() && transport_.playback != transport::PlaybackState::stopped};
                 const audio::AudioFileCommitAction modelCommit{
                     &commitContext,
                     [](void* rawContext) noexcept {
@@ -975,14 +1120,20 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                         context.application->session_.project.swap(*context.candidate);
                         context.application->session_.waveforms.swap(*context.waveforms);
                         context.application->audibility_ = context.audibility;
-                        context.application->transport_.stopAndRewind();
+                        if (!context.preserve) context.application->transport_.stopAndRewind();
                         context.application->transport_.setDuration(
                             context.application->session_.project.duration());
-                        context.application->session_.history.commitBarrier();
+                        if (context.pending)
+                            context.application->session_.history.commit(std::move(*context.pending));
+                        else context.application->session_.history.commitBarrier();
                     }};
 
-                if (!audioEngine_.commitPreparedProcessingPlan(
-                        std::move(planPreparation.prepared), modelCommit)) {
+                const bool published = commitContext.preserve
+                    ? audioEngine_.commitPreparedProcessingPlanPreservingTransport(
+                          std::move(planPreparation.prepared), modelCommit)
+                    : audioEngine_.commitPreparedProcessingPlan(
+                          std::move(planPreparation.prepared), modelCommit);
+                if (!published) {
                     return {commands::CommandStatus::rejected,
                             "Prepared WAV could not be committed",
                             commands::CommandError::commitFailed};
@@ -990,14 +1141,12 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
 
                 pendingAudioCommandSequence_ =
                     audioEngine_.transportSnapshot().lastProcessedCommandSequence;
-                if (!waveformDiagnostic.empty())
-                    successMessage += " | Waveform unavailable: " + waveformDiagnostic;
                 return {commands::CommandStatus::accepted,
                         std::move(successMessage)};
             } else if constexpr (std::is_same_v<T, commands::AddClip> ||
                                  std::is_same_v<T, commands::RemoveClip> ||
                                  std::is_same_v<T, commands::RemoveSource>) {
-                if (transport_.playback == transport::PlaybackState::playing) {
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing) {
                     return {commands::CommandStatus::rejected,
                             "Clips cannot change during playback",
                             commands::CommandError::transportMustBeStopped};
@@ -1271,6 +1420,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                 std::is_same_v<T, commands::SetTrackGain> ||
                 std::is_same_v<T, commands::SetTrackPan> ||
                 std::is_same_v<T, commands::SetTrackMute> ||
+                std::is_same_v<T, commands::SetTrackPolarity> ||
                 std::is_same_v<T, commands::SetTrackSolo>) {
                 const auto* track = session_.project.findTrack(value.track);
                 if (track == nullptr) {
@@ -1292,9 +1442,15 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                     updated.pan = value.pan;
                 } else if constexpr (std::is_same_v<T, commands::SetTrackMute>) {
                     updated.muted = value.muted;
+                } else if constexpr (std::is_same_v<T,commands::SetTrackPolarity>) {
+                    updated.polarityInverted = value.inverted;
                 } else {
                     updated.solo = value.solo;
                 }
+                if (studioMixHistory_ && track->mix == updated) return std::move(parameterSuccess);
+                if (!stageMix(value.track, track->mix, updated))
+                    return {commands::CommandStatus::rejected, "Mix history capacity exceeded",
+                            commands::CommandError::historyCapacityExceeded};
                 const auto audibility = resolveAudibility(
                     session_.project, value.track, &updated);
                 const auto published = audioEngine_.tryUpdateTrackMix(
@@ -1305,7 +1461,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                 }
                 static_cast<void>(session_.project.setTrackMix(value.track, updated));
                 audibility_ = audibility;
-                session_.history.commitBarrier();
+                commitMix();
                 return std::move(parameterSuccess);
             } else if constexpr (std::is_same_v<T, commands::SetMasterGain>) {
                 if (!value.gain.isValid()) {
@@ -1313,12 +1469,16 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                             "Master gain must be finite and between -100 and +12 dB"};
                 }
                 const mixer::MasterMixState updated{value.gain};
+                if (studioMixHistory_ && session_.project.masterMix() == updated) return std::move(parameterSuccess);
+                if (!stageMix(processors::MasterTarget{}, session_.project.masterMix(), updated))
+                    return {commands::CommandStatus::rejected, "Mix history capacity exceeded",
+                            commands::CommandError::historyCapacityExceeded};
                 if (!audioEngine_.tryUpdateMasterMix(mixer::prepare(updated))) {
                     return {commands::CommandStatus::rejected,
                             "Mixer parameter queue is full"};
                 }
                 static_cast<void>(session_.project.setMasterMix(updated));
-                session_.history.commitBarrier();
+                commitMix();
                 return std::move(parameterSuccess);
             } else if constexpr (
                 std::is_same_v<T, commands::SetSendLevel> ||
@@ -1338,13 +1498,17 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                 } else {
                     updated.muted = value.muted;
                 }
+                if (studioMixHistory_ && send->mix == updated) return std::move(parameterSuccess);
+                if (!stageMix(value.send, send->mix, updated))
+                    return {commands::CommandStatus::rejected, "Mix history capacity exceeded",
+                            commands::CommandError::historyCapacityExceeded};
                 if (!audioEngine_.tryUpdateSendMix(
                         value.send, mixer::prepare(updated))) {
                     return {commands::CommandStatus::rejected,
                             "Mixer parameter queue is full"};
                 }
                 static_cast<void>(session_.project.setSendMix(value.send, updated));
-                session_.history.commitBarrier();
+                commitMix();
                 return std::move(parameterSuccess);
             } else if constexpr (
                 std::is_same_v<T, commands::SetBusGain> ||
@@ -1374,6 +1538,10 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                 } else {
                     updated.solo = value.solo;
                 }
+                if (studioMixHistory_ && bus->mix == updated) return std::move(parameterSuccess);
+                if (!stageMix(value.bus, bus->mix, updated))
+                    return {commands::CommandStatus::rejected, "Mix history capacity exceeded",
+                            commands::CommandError::historyCapacityExceeded};
                 const auto audibility = resolveAudibility(
                     session_.project, {}, nullptr, value.bus, &updated);
                 if (!audioEngine_.tryUpdateBusMix(
@@ -1383,21 +1551,59 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                 }
                 static_cast<void>(session_.project.setBusMix(value.bus, updated));
                 audibility_ = audibility;
-                session_.history.commitBarrier();
+                commitMix();
                 return std::move(parameterSuccess);
             } else if constexpr (
+                std::is_same_v<T, commands::CopyProcessor> ||
+                std::is_same_v<T, commands::PutExternalEffect> ||
                 std::is_same_v<T, commands::AddProcessor> ||
                 std::is_same_v<T, commands::RemoveProcessor> ||
                 std::is_same_v<T, commands::MoveProcessor>) {
-                if (transport_.playback == transport::PlaybackState::playing) {
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing) {
                     return {commands::CommandStatus::rejected,
                             "Insert structure cannot change during playback"};
                 }
                 try {
                     auto candidate = session_.project;
                     std::string message;
-                    if constexpr (std::is_same_v<T,
-                                                 commands::AddProcessor>) {
+                    if constexpr (std::is_same_v<T, commands::PutExternalEffect>) {
+                        if (!value.state.externalPermit || !processors::validExternalEffectState(value.state))
+                            return {commands::CommandStatus::rejected, "Missing plug-in approval"};
+                        if (value.state.id.isValid()) {
+                            if (!candidate.restoreExternalProcessor(value.state))
+                                return {commands::CommandStatus::rejected, "The insert has changed"};
+                            return commitMixer(std::move(candidate), "Plug-in reconnected", true);
+                        }
+                    }
+                    if constexpr (std::is_same_v<T, commands::PutExternalEffect> ||
+                                  std::is_same_v<T, commands::CopyProcessor> ||
+                                  std::is_same_v<T, commands::AddProcessor>) {
+                        const auto count = std::visit([&](auto destination) -> std::size_t {
+                            using D = decltype(destination);
+                            if constexpr (std::is_same_v<D, tracks::TrackId>) {
+                                auto* t = candidate.findTrack(destination);
+                                return t ? t->inserts.processors.size() : 0;
+                            } else if constexpr (std::is_same_v<D, routing::BusId>) {
+                                auto* b = candidate.routing().findBus(destination);
+                                return b ? b->inserts.processors.size() : 0;
+                            } else return candidate.masterInserts().processors.size();
+                        }, value.target);
+                        if (studioMixHistory_ && count >= 8)
+                            return {commands::CommandStatus::rejected, "Studio insert limit reached. Existing chain retained"};
+                    }
+                    if constexpr (std::is_same_v<T, commands::CopyProcessor>) {
+                        const auto* source = session_.project.findProcessor(value.source);
+                        if (!source || source->type.identifier == processors::externalEffectType ||
+                            !candidate.appendProcessor(value.target, *source).isValid())
+                            return {commands::CommandStatus::rejected, "Select a native insert to copy"};
+                        message = "Copied native insert";
+                    } else if constexpr (std::is_same_v<T, commands::PutExternalEffect>) {
+                        if (!candidate.appendProcessor(value.target, value.state).isValid())
+                            return {commands::CommandStatus::rejected, "Invalid plug-in state"};
+                        message = "Connected external insert";
+                    } else if constexpr (std::is_same_v<T, commands::AddProcessor>) {
+                        if (value.type.identifier == processors::externalEffectType)
+                            return {commands::CommandStatus::rejected, "Scan and approve this plug-in first"};
                         const auto id = candidate.addProcessor(value.target,
                                                                value.type);
                         message = "Added processor " +
@@ -1417,8 +1623,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                         }
                         message = "Moved processor";
                     }
-                    return commitStructuralProject(std::move(candidate),
-                                                   std::move(message));
+                    return commitMixer(std::move(candidate),std::move(message),true);
                 } catch (const std::bad_alloc&) {
                     return {commands::CommandStatus::rejected,
                             "Not enough memory to prepare insert structure"};
@@ -1431,10 +1636,15 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                 }
             } else if constexpr (
                 std::is_same_v<T, commands::SetProcessorBypass>) {
-                if (session_.project.findProcessor(value.processor) == nullptr) {
+                const auto* processor = session_.project.findProcessor(value.processor);
+                if (processor == nullptr) {
                     return {commands::CommandStatus::rejected,
                             "Processor does not exist"};
                 }
+                if (studioMixHistory_ && processor->bypassed == value.bypassed) return std::move(parameterSuccess);
+                if (!stageMix(value.processor, processor->bypassed, value.bypassed))
+                    return {commands::CommandStatus::rejected, "Mix history capacity exceeded",
+                            commands::CommandError::historyCapacityExceeded};
                 if (!audioEngine_.tryUpdateProcessorBypass(
                         value.processor, value.bypassed)) {
                     return {commands::CommandStatus::rejected,
@@ -1442,7 +1652,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                 }
                 static_cast<void>(session_.project.setProcessorBypass(
                     value.processor, value.bypassed));
-                session_.history.commitBarrier();
+                commitMix();
                 return std::move(parameterSuccess);
             } else if constexpr (
                 std::is_same_v<T, commands::SetProcessorParameter>) {
@@ -1451,6 +1661,10 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                     return {commands::CommandStatus::rejected,
                             "Processor does not exist"};
                 }
+                // The native editor is authoritative until a host-parameter
+                // write has a durable, per-instance acknowledgement.
+                if (processor->type.identifier == processors::externalEffectType)
+                    return {commands::CommandStatus::rejected, "Edit this effect in its native window"};
                 if (processor->type.identifier ==
                         processors::internalGainProcessorType &&
                     (value.parameter != processors::gainParameterId ||
@@ -1463,6 +1677,14 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                                                         value.parameter, value.value)) {
                     return {commands::CommandStatus::rejected, "Invalid Audio Pro parameter"};
                 }
+                const auto parameter = std::find_if(processor->parameters.begin(), processor->parameters.end(),
+                    [&](auto p) { return p.id == value.parameter; });
+                if (parameter == processor->parameters.end() || !std::isfinite(value.value))
+                    return {commands::CommandStatus::rejected, "Invalid processor parameter"};
+                if (studioMixHistory_ && parameter->value == value.value) return std::move(parameterSuccess);
+                if (!stageMix(history::ParameterTarget{value.processor, value.parameter}, parameter->value, value.value))
+                    return {commands::CommandStatus::rejected, "Mix history capacity exceeded",
+                            commands::CommandError::historyCapacityExceeded};
                 const auto preparedValue =
                     processor->type.identifier ==
                             processors::internalGainProcessorType
@@ -1476,12 +1698,12 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                 }
                 static_cast<void>(session_.project.setProcessorParameter(
                     value.processor, value.parameter, value.value));
-                session_.history.commitBarrier();
+                commitMix();
                 return std::move(parameterSuccess);
             } else if constexpr (
                 std::is_same_v<T, commands::SetTrackOutputDestination> ||
                 std::is_same_v<T, commands::SetBusOutputDestination>) {
-                if (transport_.playback == transport::PlaybackState::playing) {
+                if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing) {
                     return {commands::CommandStatus::rejected,
                             "Routing cannot change during playback"};
                 }
@@ -1501,7 +1723,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                                     "Invalid bus output destination"};
                         }
                     }
-                    return commitStructuralProject(
+                    return commitMixer(
                         std::move(candidate), "Output routing updated");
                 } catch (const std::bad_alloc&) {
                     return {commands::CommandStatus::rejected,
@@ -1550,6 +1772,11 @@ audio::ProcessingPlanSpecification DawApplication::makePlanSpecification(
         specification.inserts = track.inserts;
         specification.layout = track.layout;
         specification.clips = track.clips;
+        if (track.midiRegion) {
+            auto* bus = audioEngine_.midiPreviewBus();
+            specification.midiSchedule = midi::prepare(*track.midiRegion, project.musicalTime(),
+                project.sampleRate(), bus ? bus->midiPort(track.id) : nullptr);
+        }
         result.tracks.push_back(std::move(specification));
     }
     result.sends.reserve(project.routing().sends().size());
@@ -1564,7 +1791,7 @@ commands::CommandResult DawApplication::commitStructuralProject(
     project::ProjectState candidate, std::string successMessage,
     history::UndoManager::PendingAppend* pending, int historyDirection,
     std::vector<clips::ClipId> createdClips) {
-    if (transport_.playback == transport::PlaybackState::playing) {
+    if (!liveEditingSupported() && transport_.playback == transport::PlaybackState::playing) {
         return {commands::CommandStatus::rejected,
                 "Routing cannot change during playback",
                 commands::CommandError::transportMustBeStopped};
@@ -1778,25 +2005,30 @@ commands::CommandResult DawApplication::redoRecordedAudio(
         if (!lane) continue;
         const auto& source = lane->source;
         if (!source.media.fingerprint)
-            return {CommandStatus::rejected, "Recorded media has no fingerprint", CommandError::historyInvalid};
+            return {CommandStatus::rejected, "Audio source has no fingerprint", CommandError::historyInvalid};
         auto prepared = audioEngine_.prepareVerifiedWav(source.media.originalPath,
             *source.media.fingerprint, candidateBytes);
         if (!prepared.success())
             return {CommandStatus::rejected,
-                    prepared.errorMessage.empty() ? "Recorded media is missing or changed" : std::move(prepared.errorMessage),
+                    prepared.errorMessage.empty() ? "Audio source is missing or changed" : std::move(prepared.errorMessage),
                     CommandError::preparationFailed, std::move(prepared.result)};
         const auto& metadata = prepared.prepared->metadata;
         if (metadata.sourceFrameCount != source.frameCount || metadata.sourceSampleRate != source.sampleRate ||
             metadata.channelCount != media::channelCount(source.layout))
-            return {CommandStatus::rejected, "Recorded media metadata changed", CommandError::preparationFailed};
-        if (!prepared.prepared->waveform)
-            return {CommandStatus::rejected,
-                    prepared.prepared->waveformDiagnostic.empty() ? "Recorded waveform could not be prepared"
-                                                                  : prepared.prepared->waveformDiagnostic,
-                    CommandError::preparationFailed};
-        if (candidateWaveforms.store(source.id, prepared.prepared->waveform) !=
-            waveform::WaveformCache::StoreResult::stored)
-            return {CommandStatus::rejected, "Recorded waveform exceeds the cache budget", CommandError::capacityExceeded};
+            return {CommandStatus::rejected, "Audio source metadata changed", CommandError::preparationFailed};
+        if (!prepared.prepared->waveform) {
+            if (!recording.imported)
+                return {CommandStatus::rejected,
+                        prepared.prepared->waveformDiagnostic.empty() ? "Recorded waveform could not be prepared"
+                                                                      : prepared.prepared->waveformDiagnostic,
+                        CommandError::preparationFailed};
+            candidateWaveforms.markError(source.id,"Waveform unavailable");
+        } else if (candidateWaveforms.store(source.id, prepared.prepared->waveform) !=
+                   waveform::WaveformCache::StoreResult::stored) {
+            if (!recording.imported)
+                return {CommandStatus::rejected, "Recorded waveform exceeds the cache budget", CommandError::capacityExceeded};
+            candidateWaveforms.markError(source.id,"Waveform cache limit");
+        }
         candidateBytes += metadata.sourceFrameCount.value * metadata.channelCount * sizeof(float);
         resources.push_back({source.id, std::move(prepared.prepared)});
     }
@@ -1827,7 +2059,7 @@ commands::CommandResult DawApplication::redoRecordedAudio(
             std::move(plan.prepared), commit))
         return {CommandStatus::rejected, "Recorded Redo plan could not be committed",
                 CommandError::commitFailed};
-    return {CommandStatus::accepted, "Recording restored"};
+    return {CommandStatus::accepted, recording.imported ? "Import restored" : "Recording restored"};
 }
 
 audio::PreparedAudibilityState DawApplication::resolveAudibility(

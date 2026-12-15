@@ -18,6 +18,14 @@ public:
         phase_.installPreparedFormat(exact::clockForPreparation(1, 1));
         stopAndRewind();
     }
+    // A structural edit changes only the content boundary. If the edit
+    // shortens the project past the playing head, keep rolling until Stop
+    // instead of relocating the exact phase backwards on the next sample.
+    void updateContentDuration(timeline::ProjectFrameCount duration) noexcept {
+        duration_ = duration;
+        if (isPlaying() && !loop_ && !phase_.before(integerBoundary(duration.value)))
+            runUntilStop_ = true;
+    }
     // Quiescent/non-RT. Never prepare or reduce a rate inside advanceDeviceFrame.
     bool prepareFormat(exact::ClockFormat format) noexcept {
         return phase_.installPreparedFormat(format);

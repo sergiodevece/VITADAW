@@ -1,9 +1,21 @@
 // Explicit opt-in. This creates a brief native window and loads only the
-// specified trusted LAB-T bundle in the sibling host process.
+// specified trusted LAB-T bundle in the sibling scanner and local monitor worker.
 #include "vitadaw/platform/juce/ExternalPluginWindow.h"
 #include "vitadaw/platform/juce/JuceAudioDeviceAdapter.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <iostream>
+
+namespace vitadaw::platform::juce_adapter {
+class MonitoringIntegrationAccess {
+public:
+    static void virtualStereoOutput(JuceAudioDeviceAdapter& adapter) {
+        adapter.deviceLatencyReadModel_.configurationAvailable=true;
+        adapter.deviceLatencyReadModel_.sampleRateHz=48000;
+        adapter.deviceLatencyReadModel_.confirmedBufferSizeFrames=512;
+    }
+};
+}
+
 
 namespace {
 void require(bool ok, const char* message) {
@@ -33,11 +45,13 @@ void run(const juce::File& bundle, const juce::File& dir) {
     require(panel != nullptr, "native dialog");
     juce::ComboBox* plugins{};
     juce::ComboBox* params{};
+    juce::ComboBox* tail{};
     juce::TextButton* scan{};
     juce::Slider* value{};
     for (auto* control : panel->getChildren()) {
         if (auto* box = dynamic_cast<juce::ComboBox*>(control)) {
             if (box->getTextWhenNothingSelected().contains("VST3")) plugins = box;
+            else if (box->getTitle()=="Tail length") tail=box;
             else params = box;
         }
         if (auto* button = dynamic_cast<juce::TextButton*>(control); button && button->getButtonText() == "Scan")
@@ -77,6 +91,28 @@ void run(const juce::File& bundle, const juce::File& dir) {
         }
         require(!dialog.isBusy(), action);
     };
+    select("Save list...","known.vdlist");
+    const auto known=dir.getChildFile("known.vdlist");
+    const auto record=juce::JSON::parse(known);
+    require(record["effects"].size()==1 && record["effects"][0]["path"].toString()==bundle.getFullPathName() &&
+            !record["effects"][0].hasProperty("state"),"registry stores metadata only");
+    const auto originalList=known.loadFileAsString();
+    select("Save list...","known.vdlist");
+    require(known.loadFileAsString()==originalList,"list collision leaves original intact");
+    auto missing=record.clone();
+    const auto absent=dir.getChildFile("Absent.vst3");
+    missing["effects"][0].getDynamicObject()->setProperty("path",absent.getFullPathName());
+    const auto count=plugins->getNumItems();
+    require(dir.getChildFile("moved.vdlist").replaceWithText(juce::JSON::toString(missing,true)),
+            "make metadata-only fixture");
+    select("Open list...","moved.vdlist");
+    require(plugins->getNumItems()==count+1 && !dialog.isBusy() && scan->isEnabled() &&
+            plugins->getText()==expected,"restored names do not scan or replace the selection");
+    missing["effects"][0].getDynamicObject()->setProperty("path","relative/No.vst3");
+    require(dir.getChildFile("invalid.vdlist").replaceWithText(juce::JSON::toString(missing,true)),
+            "make invalid list fixture");
+    select("Open list...","invalid.vdlist");
+    require(plugins->getNumItems()==count+1 && plugins->getText()==expected,"malformed list rejected atomically");
     select("Save preset...", "settings.vdfx");
     const auto stored = dir.getChildFile("settings.vdfx").loadFileAsString();
     require(stored.isNotEmpty(), "preset persisted");
@@ -85,6 +121,48 @@ void run(const juce::File& bundle, const juce::File& dir) {
     require(dir.getChildFile("settings.vdfx").loadFileAsString() == stored, "preset overwrite refused");
     select("Load preset...", "settings.vdfx");
     require(std::abs(value->getValue() - 0.35) < 1e-5, "preset restored");
+    require(ExternalPluginWindow::diagnosticView().isValid(),"offscreen panel");
+    click(*panel,"Load monitor FX");
+    require(plugins->isEnabled(), "monitor refuses an unavailable device");
+    MonitoringIntegrationAccess::virtualStereoOutput(adapter);
+    click(*panel,"Load monitor FX");
+    require(plugins->isEnabled(), "approval required before native loading");
+    click(*panel,"Confirm trusted VST3");
+    require(!plugins->isEnabled() && !scan->isEnabled() && value->isEnabled(),
+            "worker activated and selection locked");
+    require(!dialog.selectBundle(bundle), "cannot replace an attached effect");
+    auto* slot=app.listeningSlot();
+    require(slot!=nullptr,"real adapter monitor slot");
+    require(slot->reserved() && adapter.prepareRecording({}).errorMessage=="Remove monitor FX before recording",
+            "recording rejected before starting a take with monitor FX");
+    juce::AudioBuffer<float> listen(2,512);
+    float heard{};
+    for(int i=0;i<8;++i) {
+        listen.clear();
+        if(i==0) listen.setSample(0,0,0.2f);
+        slot->listen(listen.getArrayOfWritePointers(),2,512,48000);
+        if (i==4) heard=listen.getSample(0,0);
+        juce::Thread::sleep(12);
+    }
+    require(std::isfinite(heard) && std::abs(heard)>0.001f && std::abs(heard-0.2f)>0.00001f,
+            "monitor changes signal at the expected frame");
+    value->setValue(0.65, juce::sendNotificationSync);
+    for (int i=0;i<3;++i) {
+        listen.clear();
+        slot->listen(listen.getArrayOfWritePointers(),2,512,48000);
+        juce::Thread::sleep(10);
+    }
+    click(*panel,"Remove monitor FX");
+    require(plugins->isEnabled() && std::abs(value->getValue()-0.65)<1.e-5,
+            "removed monitor retains edited parameter");
+    listen.setSample(0,0,0.33f);
+    slot->listen(listen.getArrayOfWritePointers(),2,512,48000);
+    require(!slot->reserved() && listen.getSample(0,0)==0.33f,"monitor removed restores immediate dry route");
+    select("Save preset...","monitored.vdfx");
+    select("Load preset...","settings.vdfx");
+    require(std::abs(value->getValue()-0.35)<1.e-5,"prior preset restored");
+    select("Load preset...","monitored.vdfx");
+    require(std::abs(value->getValue()-0.65)<1.e-5,"monitor preset recalled");
     const auto fixture = dir.getChildFile("source.wav");
     std::unique_ptr<juce::OutputStream> stream = fixture.createOutputStream();
     juce::WavAudioFormat wav;
@@ -97,6 +175,13 @@ void run(const juce::File& bundle, const juce::File& dir) {
     require(writer && writer->writeFromAudioSampleBuffer(impulses, 0, impulses.getNumSamples()), "synthetic input");
     writer.reset();
     select("Choose WAV...", "source.wav");
+    require(tail && tail->getSelectedId()==1, "tail defaults to source duration");
+    tail->setSelectedId(2,juce::sendNotificationSync);
+    select("Render copy...", "extended.wav");
+    std::unique_ptr<juce::AudioFormatReader> extended(wav.createReaderFor(
+        dir.getChildFile("extended.wav").createInputStream().release(),true));
+    require(extended && extended->lengthInSamples==52101, "selected one second tail reaches worker");
+    tail->setSelectedId(1,juce::sendNotificationSync);
     select("Render copy...", "output.wav");
     require(dir.getChildFile("output.wav").getSize() > 0 && app.project().tracks().empty(),
             "worker created file without changing project");

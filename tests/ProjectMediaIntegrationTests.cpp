@@ -1,5 +1,6 @@
 #include "vitadaw/platform/juce/JuceAudioDeviceAdapter.h"
 #include "vitadaw/application/DawApplication.h"
+#include "vitadaw/platform/files/PortableCopy.h"
 #include "vitadaw/commands/CommandDispatcher.h"
 #include "vitadaw/persistence/ProjectPersistence.h"
 #include <juce_audio_formats/juce_audio_formats.h>
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fcntl.h>
+#include <future>
 #include <iostream>
 #include <new>
 #include <optional>
@@ -135,6 +137,9 @@ public:
     static void setRecoveryMarkerFault(JuceAudioDeviceAdapter& adapter,
                                        audio::RecordingRecoveryMarkerFault fault) {
         adapter.recordingRecoveryMarkerWriteOptions_ = {fault};
+    }
+    static void stallWriterForThisTake(JuceAudioDeviceAdapter& adapter) {
+        adapter.stallRecordingWorkerForTest_ = true;
     }
     static bool writerAndCapturePrepared(const JuceAudioDeviceAdapter& adapter) {
         return adapter.recordingWriter_ != nullptr && adapter.recordingFile_ != nullptr &&
@@ -287,7 +292,9 @@ void recordingRecoversAfterOverflow() {
         offered += blockFrames;
     };
 
-    // --- Take A: the service never runs, so the ring must overflow. --------
+    // Hold the autonomous writer until cleanup. No UI timer is required to
+    // drain the ring in Studio, so withholding the timer alone no longer stalls it.
+    Access::stallWriterForThisTake(adapter);
     check(accepted(commands::Record{}), "overflow recovery: first Record accepted");
     for (int guard = 0; guard < 1000 &&
                         adapter.recordingSnapshot().phase != audio::RecordingPhase::failed;
@@ -302,7 +309,7 @@ void recordingRecoversAfterOverflow() {
               overflowed.acceptedDeviceFrames.value == overflowTelemetry.ringCapacityFrames,
           "overflow recovery: the real adapter ring fails explicitly with one rejected callback");
 
-    // The application timer drains the published prefix, observes the
+    // The timer joins the worker after draining the prefix, observes the
     // failure, cleans up and stops the transport.
     app.synchroniseTransport();
     feed(false); // consumes the Stop the failure path requested
@@ -473,7 +480,136 @@ void metronomeHotToggleRecordingIsolation() {
     }
 }
 
+void portableSessionCopy() {
+#ifdef __APPLE__
+    using namespace vitadaw;
+    namespace fs = std::filesystem;
+    using Code = persistence::PersistenceCode;
+    using platform::files::savePortableCopy;
+    auto dir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                   .getNonexistentChildFile("vitadaw-portable", "", false);
+    check(dir.createDirectory().wasOk(), "portable copy: private workspace");
+    const auto base = fs::path{dir.getFullPathName().toStdString()};
+    const auto original = base / "original";
+    fs::create_directories(original / "A");
+    fs::create_directories(original / "B");
+    const auto a = original / "A" / "Bass.wav";
+    const auto b = original / "B" / "Bass.wav";
+    wav(juce::File{juce::String(a.string())}, 0.125F, 48000);
+    wav(juce::File{juce::String(b.string())}, -0.5F, 48000);
+    platform::juce_adapter::JuceAudioDeviceAdapter engine;
+    application::DawApplication app{engine, timeline::SampleRate{48000}};
+    app.enableStudioMixHistory();
+    const auto accepted = [&](commands::Command c) {
+        return app.handle(c).status == commands::CommandStatus::accepted;
+    };
+    check(accepted(commands::ImportAudioFile{a, {0}, true}) &&
+          accepted(commands::ImportAudioFile{b, {0}, true}) && app.history().size()==2 &&
+          accepted(commands::Undo{}) && app.project().tracks().size()==1 &&
+          app.project().sources().size()==1 && app.waveformCache().size()==1 &&
+          fs::exists(a) && fs::exists(b) && accepted(commands::Undo{}) &&
+          app.project().tracks().empty() && app.project().sources().empty() &&
+          app.waveformCache().size()==0 && engine.preparedAudioBytes()==0 &&
+          accepted(commands::Redo{}) && app.project().tracks()[0].id.value==1,
+          "Studio import: new track, source and clip undo atomically, retaining both WAVs");
+    fs::rename(b, original / "backup.wav");
+    wav(juce::File{juce::String(b.string())}, 0.125F, 48000);
+    check(!accepted(commands::Redo{}) && app.canRedo() && app.project().tracks().size()==1 &&
+          app.project().sources().size()==1 && app.waveformCache().size()==1,
+          "Studio import: changed WAV blocks redo without consuming it");
+    fs::remove(b);
+    fs::rename(original / "backup.wav", b);
+    check(accepted(commands::Redo{}) && app.project().tracks()[1].id.value==2 &&
+          app.waveformCache().size()==2 &&
+          accepted(commands::ImportAudioToTrack{a,{2},{960}}) &&
+          accepted(commands::Undo{}) && app.project().tracks().size()==2 &&
+          app.project().sources().size()==2 && accepted(commands::Redo{}) &&
+          app.project().sources().size()==3 && accepted(commands::Undo{}),
+          "Studio import: verified redo restores stable IDs, import to existing track retains track");
+    std::cout << "PASS Studio WAV import undo and retry after media recovery\n";
+    check(accepted(commands::SaveProjectAs{original / "mix.vitadaw"}) &&
+          accepted(commands::DuplicateClip{{1}, {480}}),
+          "portable copy: two different sources with same basename, plus a shared clip");
+    const auto prior = app.history().currentStateToken();
+    const auto before = app.renderOffline({{0},{960},timeline::SampleRate{48000},2,257});
+    check(before.success() && before.channels.at(0).at(5)<0 && before.channels.at(0).at(500)>0,
+          "portable copy: distinct source signals");
+    const auto snapshot = app.project().documentData();
+    const auto destination = base / "Session portable";
+    check(savePortableCopy(snapshot, "relative").code == Code::schemaValidationFailed &&
+          savePortableCopy(snapshot, original).code == Code::destinationExists,
+          "portable copy: reject relative path and existing directory");
+    const auto dangling = base / "dangling";
+    fs::create_directory_symlink(base / "absent", dangling);
+    check(savePortableCopy(snapshot, dangling).code == Code::destinationExists &&
+          fs::is_symlink(dangling), "portable copy: do not follow a dangling destination");
+    const auto first = savePortableCopy(snapshot, destination);
+    if (!first.success()) std::cerr << "portable failure: " << persistence::codeName(first.code)
+                                    << " phase " << static_cast<int>(first.phase) << '\n';
+    check(first.success() &&
+          savePortableCopy(snapshot, destination).code == Code::destinationExists &&
+          app.history().currentStateToken()==prior && app.session().dirty() && app.canUndo() &&
+          app.session().projectFilePath==original / "mix.vitadaw",
+          "portable copy: publish once, retain live session, unsaved edits and undo");
+    const auto concurrent = base / "Two writers";
+    auto other = std::async(std::launch::async,savePortableCopy,snapshot,concurrent);
+    const auto here = savePortableCopy(snapshot,concurrent);
+    const auto there = other.get();
+    check(((here.success() && there.code==Code::destinationExists) ||
+           (there.success() && here.code==Code::destinationExists)) &&
+          fs::is_regular_file(concurrent / "Two writers.vitadaw"),
+          "portable copy: concurrent publication has a single winner");
+    auto tooLarge = snapshot;
+    tooLarge.sources[0].media.fingerprint->fileSizeBytes=UINT64_MAX;
+    check(savePortableCopy(std::move(tooLarge),base/"Full disk").code==Code::capacityExceeded &&
+          !fs::exists(base/"Full disk"), "portable copy: reject impossible media size before staging");
+    const auto doc = destination / "Session portable.vitadaw";
+    const auto read = platform::files::nativeProjectFileIO().read(doc,persistence::maximumDocumentBytes);
+    std::string bytes(reinterpret_cast<const char*>(read.bytes.data()),read.bytes.size());
+    check(read.result.success() && bytes.find("absoluteFallback")==std::string::npos &&
+          bytes.find(base.string())==std::string::npos &&
+          std::distance(fs::directory_iterator(destination / "Audio"),fs::directory_iterator{})==2,
+          "portable copy: no original paths, one WAV per source");
+    for (const auto& source : snapshot.sources)
+        check(platform::files::verifyFingerprint(source.media.originalPath,*source.media.fingerprint).success(),
+              "portable copy: sources unmodified");
+    fs::remove(b);
+    wav(juce::File{juce::String(b.string())}, 0.25F, 48000);
+    check(savePortableCopy(snapshot, base / "Changed").code==Code::mediaChanged &&
+          !fs::exists(base / "Changed"), "portable copy: reject changed WAV without publishing");
+    fs::rename(original, base / "Absent originals");
+    check(savePortableCopy(snapshot, base / "Missing").code==Code::missingMedia &&
+          !fs::exists(base / "Missing"), "portable copy: reject missing WAV without publishing");
+    const auto moved = base / "Moved";
+    fs::rename(destination,moved);
+    check(accepted(commands::LoadProject{moved / doc.filename(),true}) && !app.session().dirty(),
+          "portable copy: reopen relocated copy without originals");
+    for (const auto& source : app.project().sources())
+        check(source.media.originalPath.parent_path()==moved / "Audio",
+              "portable copy: sources resolve inside new directory");
+    const auto after = app.renderOffline({{0},{960},timeline::SampleRate{48000},2,257});
+    check(after.success() && after.channels==before.channels,
+          "portable copy: exact samples survive relocation");
+    app.beginMixGesture();
+    check(accepted(commands::SetTrackGain{{1},{-6}}) && accepted(commands::SaveProject{}) &&
+          !app.session().dirty() && accepted(commands::SetTrackGain{{1},{-9}}) &&
+          app.session().dirty(), "Studio gesture crossing Save creates a distinct state");
+    app.endMixGesture();
+    check(accepted(commands::Undo{}) && !app.session().dirty() &&
+          app.project().tracks()[0].mix.gain.value==-6 &&
+          accepted(commands::Undo{}) && app.session().dirty() &&
+          app.project().tracks()[0].mix.gain.value==0,
+          "Studio undo visits the clean saved state without collapsing two edits");
+    for (const auto& f : fs::directory_iterator(base))
+        check(!f.path().filename().string().starts_with(".vitadaw-"),
+              "portable copy: no leftover private scratch directories after media failure");
+    check(dir.deleteRecursively(), "portable copy: clean synthetic fixtures");
+    std::cout << "PASS portable copy: collisions, changed/missing media, relocated stereo render identical\n";
+#endif
+}
+
 int main(){
+    portableSessionCopy();
     using namespace vitadaw;
     metronomeHotToggleRecordingIsolation();
     recordingRecoversAfterOverflow();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vitadaw/project/ProjectState.h"
+#include "vitadaw/history/MixEdit.h"
 
 #include <cstdint>
 #include <memory>
@@ -25,9 +26,18 @@ struct DuplicateClip { tracks::TrackId track; clips::AudioClip created; };
 struct DeleteClip { tracks::TrackId track; clips::AudioClip removed; };
 struct TempoEdit { std::optional<musical::TempoEvent> before, after; };
 struct SignatureEdit { std::optional<musical::TimeSignatureEvent> before, after; };
+struct MidiEdit {
+    tracks::TrackId track;
+    std::optional<midi::Region> before, after;
+};
 struct AutomationEdit {
     tracks::TrackId track;
     std::optional<mixer::TrackAutomation> before, after;
+};
+struct TrackIdentityEdit {
+    tracks::TrackId track;
+    std::string oldName, newName;
+    std::uint8_t oldColour{}, newColour{};
 };
 struct MarkerEdit { timeline::Marker marker; bool remove{}; };
 struct LoopRangeEdit { std::optional<musical::MusicalLoopRange> before, after; };
@@ -58,17 +68,22 @@ struct RecordedLane {
 struct RecordAudio {
     RecordedLane first;
     std::shared_ptr<const RecordedLane> second;
+    // Imported WAVs share the same verified redo path as a recorded lane.
+    // If the import created a track, retain only the empty track skeleton.
+    bool imported{};
+    TrackHistoryStatePtr importedTrack{};
 };
 
 // Model values only. No borrowed views or prepared/runtime ownership.
 class UndoableOperation {
 public:
     using Payload = std::variant<MoveClip, DuplicateClip, SplitClip,
-                                 TrimClipLeft, TrimClipRight, DeleteClip,
+                                 TrimClipLeft, TrimClipRight, DeleteClip, MixEdit,
+                                 InsertHistory, RoutingHistory,
                                  TempoEdit, SignatureEdit, LoopRangeEdit,
                                  AddAudioTrack, DeleteAudioTrack,
                                  ReorderAudioTrack, MoveClips, RegionGain,
-                                 DuplicateClips, DeleteClips, RecordAudio, MarkerEdit, AutomationEdit>;
+                                 DuplicateClips, DeleteClips, RecordAudio, MarkerEdit, AutomationEdit, TrackIdentityEdit, MidiEdit>;
     Payload payload;
     [[nodiscard]] bool isMusical() const noexcept {
         return std::holds_alternative<TempoEdit>(payload) ||
@@ -98,6 +113,7 @@ public:
     struct PendingAppend {
         std::vector<HistoryEntry> entries;
         StateToken token;
+        std::optional<MixEdit> extension{};
     };
     UndoManager() = default;
     explicit UndoManager(Limits limits) : limits_(limits) {}
@@ -108,6 +124,7 @@ public:
     [[nodiscard]] std::string_view undoLabel() const noexcept;
     [[nodiscard]] std::string_view redoLabel() const noexcept;
     [[nodiscard]] std::optional<PendingAppend> stage(UndoableOperation operation) const;
+    [[nodiscard]] std::optional<PendingAppend> stageMix(MixEdit edit, StateToken saved) const;
     void commit(PendingAppend&& pending) noexcept;
     void commitUndo() noexcept;
     void commitRedo() noexcept;

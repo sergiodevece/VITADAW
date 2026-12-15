@@ -43,6 +43,10 @@ std::unique_ptr<ProjectState> ProjectState::fromDocumentData(DocumentData data) 
         if (chain.processors.size() > maximumPreparedProcessorsPerChain) return false;
         for (const auto& processor : chain.processors) {
             if (!addId(processor.id, data.nextProcessorId, processors)) return false;
+            if (processor.type.identifier == processors::externalEffectType) {
+                if (!processors::validExternalEffectState(processor)) return false;
+                continue;
+            }
             if (processors::validAudioProState(processor)) continue;
             if (processor.type.identifier != processors::internalGainProcessorType ||
                 !processor.serializedState.empty() || processor.parameters.size() != 1 ||
@@ -56,9 +60,11 @@ std::unique_ptr<ProjectState> ProjectState::fromDocumentData(DocumentData data) 
             !addId(source.id, data.nextSourceId, sources)) return {};
     }
     for (const auto& track : data.tracks) {
-        if (!addId(track.id, data.nextTrackId, tracks) || track.name.size() > 4096 ||
+        if (!addId(track.id, data.nextTrackId, tracks) || track.name.size() > 4096 || track.colour > 8 ||
             !layoutValid(track.layout) || !track.mix.gain.isValid() || !track.mix.pan.isValid() ||
             (track.automation && !track.automation->isValid()) ||
+            (track.midiRegion && (track.layout != media::AudioChannelLayout::stereo ||
+                                  !track.clips.empty() || !track.midiRegion->valid())) ||
             track.clips.size() > maximumClipsPerTrack || !chainValid(track.inserts)) return {};
     }
     for (const auto& bus : data.routing.buses) {

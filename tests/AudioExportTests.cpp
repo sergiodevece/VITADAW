@@ -617,6 +617,43 @@ int main(int argc, char** argv) {
     }
     const auto stereoTest = path("meter-reference.wav");
     writeSource(juce::File{juce::String{stereoTest.string()}}, {signal, inverse}, 48000);
+    {
+        Adapter exportAdapter;
+        application::DawApplication converter{exportAdapter, timeline::SampleRate{48000}};
+        const auto track = importTrack(converter,stereoTest,media::AudioChannelLayout::stereo);
+        const auto start = 107;
+        const auto end = start+4097;
+        auto hq = request(start,end,44100,2,127);
+        hq.highQualityResampling = true;
+        ProgressProbe meter;
+        compareExport(converter,path("converted.wav"),hq,{&meter,cancellationRequested,progress});
+        constexpr auto convertedLength = (4097 * 441 + 479) / 480;
+        check(meter.monotonic && meter.reachedTerminal && meter.total==convertedLength,
+              "final progress counts published converted frames");
+        const auto aiff = path("converted-stem.aiff");
+        const auto stemResult = converter.exportWav({aiff,hq,aiffPcm24,false,track});
+        check(stemResult.success() && stemResult.renderedFrames.value==convertedLength,
+              "HQ isolated AIFF stem length");
+        const auto mixedFile = analyze(path("converted.wav"));
+        const auto stemFile = analyze(aiff);
+        check(!mixedFile.error && !stemFile.error &&
+              mixedFile.signal.rate==44100 && stemFile.signal.rate==44100 &&
+              mixedFile.signal.frames==convertedLength && stemFile.signal.frames==convertedLength &&
+              mixedFile.signal.channels==2 && stemFile.signal.channels==2 &&
+              mixedFile.signal.peak[0]>0.48 &&
+              std::abs(stemFile.signal.peak[0]-mixedFile.signal.peak[0])<0.000001,
+              "converted float WAV and AIFF PCM24 decode at correct rate with matching peak");
+        check(converter.exportWav({aiff,hq,aiffPcm24,false,track}).status==
+                  audio::WavExportStatus::destinationExists,"converted stem no replacement");
+        ProgressProbe interrupted;
+        interrupted.cancel=true;
+        const auto target = path("cancelled-conversion.wav");
+        const auto aborted = converter.exportWav({target,hq},
+            {&interrupted,cancellationRequested,progress});
+        check(aborted.status==audio::WavExportStatus::cancelled &&
+              !interrupted.reachedTerminal && !std::filesystem::exists(target),
+              "cancelled conversion never publishes a final WAV");
+    }
     const auto polarity = analyze(stereoTest);
     const auto& stats = polarity.signal;
     check(!polarity.error && stats.frames == count && stats.rate == 48000 && stats.channels == 2 &&

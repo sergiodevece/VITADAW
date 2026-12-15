@@ -7,15 +7,18 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <cmath>
+#include "vitadaw/platform/juce/StudioControls.h"
+#include "vitadaw/platform/juce/StudioStyle.h"
 
 namespace vitadaw::platform::juce_adapter {
 
 class ExportPanel final : public juce::Component, private juce::Timer {
 public:
-    explicit ExportPanel(application::DawApplication& app) : app_(app) {
+    explicit ExportPanel(application::DawApplication& app, std::optional<ui::timeline::TimeSelection> range={})
+        : app_(app), selected_(range) {
         for (auto* component : std::initializer_list<juce::Component*>{
                 &mode_, &format_, &rate_, &name_, &start_, &end_, &dither_, &full_,
-                &go_, &cancel_, &progress_, &info_, &result_, &inspect_, &spectrum_})
+                &selection_, &cycle_, &seconds_, &quality_, &trimLatency_, &go_, &cancel_, &progress_, &info_, &result_, &inspect_, &spectrum_})
             addAndMakeVisible(component);
 
         mode_.addItem("Stereo mix", 1);
@@ -32,10 +35,34 @@ public:
             if (projectRate == rate_.getItemId(i))
                 rate_.setSelectedItemIndex(i, juce::dontSendNotification);
         name_.setInputRestrictions(64);
-        name_.setText("Mix");
+        name_.setText(app_.session().projectFilePath.empty()?"Mix":
+                      juce::String(app_.session().projectFilePath.stem().string())+" Mix");
+        trimLatency_.setToggleState(true, juce::dontSendNotification);
+        trimLatency_.setTooltip("Remove the initial processing delay and keep the last samples at the selected file length.");
+        quality_.setToggleState(true,juce::dontSendNotification);
+        quality_.setTooltip("Mix at the project rate and band-limit the final bus before conversion");
+        rate_.onChange=[this]{refresh();};
         for (auto* field : {&start_, &end_})
             field->setInputRestrictions(16, "0123456789");
         fullRange();
+        if(selected_ && selected_->isValid() && selected_->exclusiveEndFrame.value<=app_.project().duration().value)
+            setRange(selected_->startFrame.value,selected_->exclusiveEndFrame.value);
+        start_.onTextChange=end_.onTextChange=[this]{showLength();};
+        selection_.onClick = [this] {
+            if(selected_)setRange(selected_->startFrame.value,selected_->exclusiveEndFrame.value);
+        };
+        cycle_.onClick = [this] {
+            if(auto loop=app_.project().loopRange()) {
+                auto a=app_.musicalTime().exactProjectFrameAtTick(loop->start);
+                auto b=app_.musicalTime().exactProjectFrameAtTick(loop->end);
+                if(a&&b){
+                    const auto first=app_.musicalTime().musicalPositionAt(a.value);
+                    const auto last=app_.musicalTime().musicalPositionAt(b.value);
+                    if(first&&last) {useCycle(a.value,b.value);return;}
+                }
+            }
+            message("Set a cycle range in the arrangement first.",true);
+        };
         full_.onClick = [this] { fullRange(); };
         dither_.setToggleState(true, juce::dontSendNotification);
         format_.onChange = [this] { refresh(); };
@@ -61,31 +88,67 @@ public:
         return !batch_ && !analysis_ && !choosing_;
     }
 
-    void resized() override {
-        auto area = getLocalBounds().reduced(18, 12);
-        spectrum_.setBounds(area.removeFromBottom(200).reduced(4, 0));
-        auto row = area.removeFromTop(58);
-        field(0, "Output", mode_, row.removeFromLeft(180));
-        field(1, "Format", format_, row.removeFromLeft(238));
-        field(2, "Sample rate", rate_, row);
-        row = area.removeFromTop(58);
-        field(3, "Start frame", start_, row.removeFromLeft(225));
-        field(4, "End frame (exclusive)", end_, row.removeFromLeft(225));
-        full_.setBounds(row.withTrimmedTop(21).reduced(4, 3));
-        row = area.removeFromTop(58);
-        field(5, "File name without extension", name_, row.removeFromLeft(355));
-        dither_.setBounds(row.withTrimmedTop(21).reduced(4, 3));
-        info_.setBounds(area.removeFromTop(44));
-        row = area.removeFromTop(40);
-        go_.setBounds(row.removeFromRight(190).reduced(4, 4));
-        cancel_.setBounds(row.removeFromRight(95).reduced(4, 4));
-        inspect_.setBounds(row.removeFromRight(130).reduced(4, 4));
-        progress_.setBounds(row.reduced(4, 9));
-        area.removeFromTop(8);
-        result_.setBounds(area);
+    void paint(juce::Graphics& g) override {
+        using namespace studio;
+        g.fillAll(base);
+        caption(g,"EXPORT AUDIO",{22,10,205,20},14,teal);
+        caption(g,"Monitor FX excluded",{295,10,getWidth()-319,20},12,soft,false,juce::Justification::centredRight);
+        g.setColour(edge);g.drawHorizontalLine(185,22.f,float(getWidth()-22));
     }
-
+    void resized() override {
+        auto area = getLocalBounds().reduced(18,9);
+        area.removeFromTop(25);
+        auto row = area.removeFromTop(56);
+        field(0,"Output",mode_,row.removeFromLeft(169));
+        field(1,"Format",format_,row.removeFromLeft(234));
+        field(2,"Sample rate",rate_,row);
+        row=area.removeFromTop(55);
+        field(3,"Start frame",start_,row.removeFromLeft(140));
+        field(4,"End frame (exclusive)",end_,row.removeFromLeft(148));
+        seconds_.setBounds(row.withTrimmedTop(16).reduced(4,2));
+        row=area.removeFromTop(34);
+        full_.setBounds(row.removeFromLeft(122).reduced(4,3));
+        selection_.setBounds(row.removeFromLeft(116).reduced(4,3));
+        cycle_.setBounds(row.removeFromLeft(100).reduced(4,3));
+        quality_.setBounds(row.reduced(5,1));
+        area.removeFromTop(14);
+        row=area.removeFromTop(54);
+        field(5,"File name",name_,row.removeFromLeft(340));
+        auto options = row.reduced(3, 1);
+        trimLatency_.setBounds(options.removeFromTop(options.getHeight() / 2));
+        dither_.setBounds(options);
+        info_.setBounds(area.removeFromTop(40));
+        row=area.removeFromTop(39);
+        go_.setBounds(row.removeFromRight(190).reduced(4,3));
+        cancel_.setBounds(row.removeFromRight(76).reduced(4,3));
+        inspect_.setBounds(row.removeFromRight(116).reduced(4,3));
+        progress_.setBounds(row.reduced(4,9));
+        result_.setBounds(area.removeFromTop(48));
+        spectrum_.setBounds(area.reduced(4,2));
+    }
 private:
+    void setRange(juce::int64 a,juce::int64 b){
+        start_.setText(juce::String(a),false);end_.setText(juce::String(b),false);showLength();
+    }
+    void showLength(){
+        auto a=start_.getText().getLargeIntValue(),b=end_.getText().getLargeIntValue();
+        const auto hz=app_.project().sampleRate().hertz();
+        if(b<=a||b>app_.project().duration().value) {
+            seconds_.setText("Range outside the project",juce::dontSendNotification);return;
+        }
+        seconds_.setText(juce::String(a/hz,3)+" s   -   "+juce::String(b/hz,3)+" s     /     "+juce::String((b-a)/hz,3)+" s",juce::dontSendNotification);
+    }
+    template<typename Frame>
+    void useCycle(Frame a,Frame b) {
+        auto boundary=[](auto point){
+            const auto v=audio::exact::floorPosition(point);
+            return v.frame+(audio::exact::zero(audio::exact::wide(v.remainder))?0:1);
+        };
+        const auto start=boundary(a),end=boundary(b);
+        if(start>=end||end>app_.project().duration().value)
+            return message("The cycle must fit inside the project.",true);
+        setRange(start,end);
+    }
     void field(int index, const juce::String& text, juce::Component& editor, juce::Rectangle<int> r) {
         auto& label = labels_[index];
         addAndMakeVisible(label);
@@ -96,19 +159,21 @@ private:
     }
 
     void fullRange() {
-        start_.setText("0");
-        end_.setText(juce::String(static_cast<juce::int64>(app_.project().duration().value)));
+        setRange(0,app_.project().duration().value);
     }
 
     void refresh() {
         const auto active = !batch_ && !analysis_ && !choosing_;
         for (auto* control : std::initializer_list<juce::Component*>{
-                &mode_, &format_, &rate_, &name_, &go_, &full_, &start_, &end_, &inspect_})
+                &mode_, &format_, &rate_, &name_, &go_, &full_, &start_, &end_, &trimLatency_, &inspect_})
             control->setEnabled(active);
+        selection_.setEnabled(active&&selected_&&selected_->isValid()&&selected_->exclusiveEndFrame.value<=app_.project().duration().value);
+        cycle_.setEnabled(active&&app_.project().loopRange().has_value());
+        quality_.setEnabled(active&&rate_.getSelectedId()!=app_.project().sampleRate().hertz());
         dither_.setEnabled(active && format_.getSelectedId() != 1);
         cancel_.setEnabled(batch_ || analysis_);
         info_.setText(mode_.getSelectedId() == 1
-            ? "Range uses project frames. The mix includes active inserts, sends and master processing."
+            ? "Mix includes inserts, sends and master. Existing files are never replaced."
             : "One stereo file per track in session order. Mute, solo, sends and master processing apply. "
               "Nonlinear effects can change the sum.", juce::dontSendNotification);
     }
@@ -171,6 +236,8 @@ private:
         if (index < 0 || rate_.getSelectedId() <= 0) return message("Choose an output format and rate.", true);
         audio::WavExportRequest request;
         request.render = {{start}, {end}, timeline::SampleRate{static_cast<double>(rate_.getSelectedId())}, 2};
+        request.render.highQualityResampling=quality_.getToggleState();
+        request.render.trimProcessingLatency = trimLatency_.getToggleState();
         request.encoding = formats[static_cast<std::size_t>(index)];
         request.dither = index != 0 && dither_.getToggleState();
         const auto extension = index < 3 ? ".wav" : ".aiff";
@@ -267,6 +334,11 @@ private:
     }
 
     application::DawApplication& app_;
+    std::optional<ui::timeline::TimeSelection> selected_;
+    juce::Label seconds_;
+    juce::ToggleButton quality_{"High quality resampling"};
+    juce::ToggleButton trimLatency_{"Trim processing delay"};
+    juce::TextButton selection_{"Selection"},cycle_{"Cycle"};
     juce::ComboBox mode_, format_, rate_;
     juce::TextEditor name_, start_, end_;
     juce::ToggleButton dither_{"TPDF dither for integer PCM"};
@@ -286,18 +358,22 @@ private:
 
 class ExportWindow final : public juce::DialogWindow {
 public:
-    explicit ExportWindow(application::DawApplication& app)
+    explicit ExportWindow(application::DawApplication& app, std::optional<ui::timeline::TimeSelection> range={})
         : DialogWindow("VitaDAW  /  Export audio", juce::Colour{0xff1a1e23}, true) {
         setUsingNativeTitleBar(true);
-        setContentOwned(new ExportPanel(app), true);
+        setLookAndFeel(&style_);
+        setContentOwned(new ExportPanel(app,range), true);
         if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) centreWithSize(626, 568);
     else setBounds(0,0,626,568);
         setVisible(true);
     }
+    ~ExportWindow() override { setLookAndFeel(nullptr); }
     void closeButtonPressed() override {
         if (auto* panel = dynamic_cast<ExportPanel*>(getContentComponent()); panel && panel->canClose())
             setVisible(false);
     }
+private:
+    StudioStyle style_;
 };
 
 } // namespace vitadaw::platform::juce_adapter

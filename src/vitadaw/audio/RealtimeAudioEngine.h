@@ -51,6 +51,24 @@ public:
     [[nodiscard]] bool prepareLegacyDeviceRate(timeline::SampleRate deviceRate) noexcept;
     void configure(const PreparedProcessingPlan& plan,
                    ProcessingPlanRuntime& runtime) noexcept;
+    // Only the owning offline render thread reads this after processBlock.
+    // The failure survives transport resets until the next configure().
+    [[nodiscard]] bool offlineInsertFailed() const noexcept { return offlineInsertFailed_; }
+    // Single control producer, fresh independently prepared bundle. Zero
+    // rejects without publication. Keep the PREVIOUS bundle and all of its
+    // sources alive until acknowledgedLivePlan() reaches the returned ticket.
+    // The new bundle in turn lives until replaced and retired, or quiescence.
+    static constexpr std::size_t livePlanCapacity = 8;
+    [[nodiscard]] std::uint64_t tryPublishLivePlan(
+        PreparedProcessingBundle& next,
+        const ProcessingPlanSpecification* previousSpecification,
+        const ProcessingPlanSpecification& nextSpecification) noexcept;
+    [[nodiscard]] std::uint64_t acknowledgedLivePlan() const noexcept {
+        return acknowledgedLivePlan_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::uint64_t appliedLivePlanCount() const noexcept {
+        return appliedLivePlanCount_.load(std::memory_order_acquire);
+    }
     // Called only with a quiescent consumer. The supplied context remains owned
     // off RT and must outlive every callback until the next quiescent swap.
     [[nodiscard]] bool canConfigureTemporalContext(
@@ -201,21 +219,31 @@ private:
         mixer::PreparedSendMixState mix;
     };
     struct ProcessorBypassCommand {
-        std::uint64_t planGeneration{};
         std::size_t processorIndex{};
         bool bypassed{};
     };
     struct ProcessorParameterCommand {
-        std::uint64_t planGeneration{};
         std::size_t processorIndex{};
         processors::ParameterId parameter;
         float preparedValue{};
         std::uint32_t frameOffset{};
     };
+    // Graph changes and dense-index updates share one FIFO cutoff. A
+    // parameter can only run against the exact table that resolved its ID.
+    struct LivePlanCommand { std::uint64_t ticket{}; };
+    struct LivePlanTransfer {
+        PreparedProcessingBundle* bundle{};
+        std::array<std::uint16_t, maximumTrackCount> tracks;
+        std::array<std::uint16_t, maximumBusCount> buses;
+        std::array<std::uint16_t, maximumPreparedSends> sends;
+        std::array<std::uint16_t, maximumPreparedProcessors> processors;
+    };
+    void resetPlanQueue() noexcept;
+    void applyLivePlan(std::uint64_t ticket) noexcept;
     using ParameterCommand =
         std::variant<TrackMixCommand, BusMixCommand, MasterMixCommand,
                      SendMixCommand, ProcessorBypassCommand,
-                     ProcessorParameterCommand>;
+                     ProcessorParameterCommand, LivePlanCommand>;
     static_assert(std::is_trivially_copyable_v<ParameterCommand>);
 
     [[nodiscard]] AudioControlRequestResult enqueue(
@@ -285,12 +313,11 @@ private:
     std::span<const PreparedTrackRoute> tracks_;
     std::span<const PreparedBusNode> buses_;
     std::span<const PreparedSendDescriptor> sends_;
-    std::span<const PreparedSendIndex> sendIndexById_;
     std::span<const PreparedProcessorDescriptor> processors_;
-    std::span<const PreparedProcessorIndex> processorIndexById_;
     std::span<const ProcessingStep> order_;
     PreparedInsertRange masterInserts_;
     processors::ProcessingFormat processingFormat_;
+    bool offlineInsertFailed_{};
     std::size_t blockCapacity_{defaultProcessingBlockCapacity};
     ProcessingPlanRuntime* runtime_{};
     const PreparedProcessingPlan* plan_{};
@@ -327,7 +354,16 @@ private:
     std::array<ParameterCommand, parameterCommandCapacity> parameterCommands_{};
     std::atomic<std::size_t> parameterWriteIndex_{};
     std::atomic<std::size_t> parameterReadIndex_{};
-    std::atomic<std::uint64_t> planGeneration_{1};
+    // Control owns the latest enqueued immutable plan view. Never read the
+    // callback's plan_, runtime_, spans or mixer counts from the producer.
+    const PreparedProcessingPlan* controlPlan_{};
+    std::span<const PreparedTrackRoute> controlTracks_;
+    std::uint64_t publishedLivePlan_{};
+    std::atomic<std::uint64_t> acknowledgedLivePlan_{};
+    std::atomic<std::uint64_t> appliedLivePlanCount_{};
+    std::array<LivePlanTransfer, livePlanCapacity> livePlans_{};
+    std::array<TrackMixSmoother, maximumTrackCount> nextTrackMix_{};
+    std::array<BusMixSmoother, maximumBusCount> nextBusMix_{};
     std::array<tracks::TrackId, maximumTrackCount> meterTrackIds_{};
     std::array<mixer::StereoPeak, maximumTrackCount> trackPeaks_{};
     std::array<routing::BusId, maximumBusCount> meterBusIds_{};

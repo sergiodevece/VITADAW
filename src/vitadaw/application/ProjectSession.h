@@ -19,11 +19,26 @@ struct ProjectSession {
     std::optional<tracks::TrackId> armedTrack;
     std::optional<tracks::TrackId> secondArmedTrack;
     void reconcileArming() noexcept {
-        if (armedTrack && !project.findTrack(*armedTrack)) armedTrack.reset();
-        if (!armedTrack || (secondArmedTrack && !project.findTrack(*secondArmedTrack)))
+        if (armedTrack && (!project.findTrack(*armedTrack) || project.findTrack(*armedTrack)->midiRegion)) armedTrack.reset();
+        if (!armedTrack || (secondArmedTrack && (!project.findTrack(*secondArmedTrack) || project.findTrack(*secondArmedTrack)->midiRegion)))
             secondArmedTrack.reset();
     }
-    [[nodiscard]] bool dirty() const noexcept { return history.currentStateToken() != savedStateToken; }
+    template<class Visitor>
+    void visitExternalEdits(Visitor&& visit) const {
+        const auto inspect = [&](const processors::InsertChain& chain) {
+            for (const auto& state : chain.processors)
+                if (auto edits = processors::externalEffectEdits(state)) visit(edits);
+        };
+        for (const auto& track : project.tracks()) inspect(track.inserts);
+        for (const auto& bus : project.routing().buses()) inspect(bus.inserts);
+        inspect(project.masterInserts());
+    }
+    [[nodiscard]] bool dirty() const noexcept {
+        if (history.currentStateToken() != savedStateToken) return true;
+        bool changed{};
+        visitExternalEdits([&](const auto& edits) noexcept { changed |= edits->dirty(); });
+        return changed;
+    }
     void adopt(project::ProjectState& candidate, std::filesystem::path& path,
                waveform::WaveformCache& candidateWaveforms) noexcept {
         project.swap(candidate);

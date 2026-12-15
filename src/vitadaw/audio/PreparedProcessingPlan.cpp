@@ -1,4 +1,5 @@
 #include "vitadaw/audio/PreparedProcessingPlan.h"
+#include "vitadaw/midi/MidiInstrument.h"
 
 #include <algorithm>
 #include <array>
@@ -82,6 +83,56 @@ ProcessingPlanRuntime::ProcessingPlanRuntime(std::size_t busCount,
     }
 }
 
+void ProcessingPlanRuntime::adoptRouteDelays(
+    const PreparedProcessingPlan& next, const PreparedProcessingPlan& previous,
+    ProcessingPlanRuntime& previousRuntime) noexcept {
+    if (next.stereoProcessingFormat.sampleRate != previous.stereoProcessingFormat.sampleRate ||
+        next.projectSampleRate != previous.projectSampleRate ||
+        next.compensation != previous.compensation) return;
+    if (next.masterOutputLatency == previous.masterOutputLatency)
+        seekPreroll = previousRuntime.seekPreroll;
+    if (routeDelays.empty() || previousRuntime.routeDelays.empty()) return;
+
+    // IDs, not dense positions, identify unchanged branches. Walk the sorted
+    // tables once and swap ownership. No sample copy or release on this thread.
+    const auto match = [](const auto& current, const auto& old, auto visit) {
+        auto it = old.begin();
+        for (const auto& entry : current) {
+            while (it != old.end() && it->id < entry.id) ++it;
+            if (it != old.end() && it->id == entry.id) visit(entry, *it);
+        }
+    };
+    const auto destination = [](const auto& plan, std::size_t index) {
+        return index == masterDestinationIndex ? routing::BusId{} : plan.buses[index].id;
+    };
+    const auto transfer = [&](const auto& route, const auto& old) {
+        const auto delay = route.outputDelay;
+        if (delay.frames != 0 && delay.frames == old.outputDelay.frames &&
+            destination(next, route.destinationBusIndex) ==
+                destination(previous, old.destinationBusIndex)) {
+            std::swap(routeDelays[delay.runtimeIndex],
+                      previousRuntime.routeDelays[old.outputDelay.runtimeIndex]);
+        }
+    };
+    const auto transferMain = [&](const auto& route, const auto& old) {
+        if (route.mainOutputLatency == old.mainOutputLatency) transfer(route, old);
+    };
+    match(next.tracks, previous.tracks, transferMain);
+    match(next.buses, previous.buses, transferMain);
+    const auto sourceId = [](const auto& plan, const auto& send) {
+        return send.sourceKind == PreparedSendSourceKind::track
+            ? plan.tracks[send.sourceIndex].id.value
+            : plan.buses[send.sourceIndex].id.value;
+    };
+    match(next.sendIndexById, previous.sendIndexById, [&](auto index, auto oldIndex) {
+        const auto& send = next.sends[index.denseIndex];
+        const auto& old = previous.sends[oldIndex.denseIndex];
+        if (send.sourceKind == old.sourceKind && send.tapPoint == old.tapPoint &&
+            send.sourceTapLatency == old.sourceTapLatency &&
+            sourceId(next, send) == sourceId(previous, old)) transfer(send, old);
+    });
+}
+
 PreparedProcessingBundle::PreparedProcessingBundle(
     PreparedProcessingPlan preparedPlan, ProcessingPlanRuntime preparedRuntime)
     : plan(std::move(preparedPlan)), runtime(std::move(preparedRuntime)) {}
@@ -152,7 +203,8 @@ static ProcessingPlanPreparationResult prepareProcessingPlanImpl(
     std::span<const PreparedSourceView> preparedSources,
     std::size_t blockCapacity,
     std::size_t memoryBudgetBytes,
-    const processors::IAudioProcessorFactory* processorFactory) noexcept {
+    const processors::IAudioProcessorFactory* processorFactory,
+    RouteLatencyCompensation compensation) noexcept {
     try {
         const auto* factory = processorFactory != nullptr
                                   ? processorFactory
@@ -363,6 +415,8 @@ static ProcessingPlanPreparationResult prepareProcessingPlanImpl(
         }
 
         PreparedProcessingPlan plan;
+        plan.compensation = compensation;
+        const bool compensate = compensation == RouteLatencyCompensation::enabled;
         plan.exactClock = exact::clockForPreparation(specification.projectSampleRate.hertz(), processingSampleRate.hertz());
         if (!plan.exactClock.valid) return {nullptr, "Unsupported exact project/device rate configuration"};
         plan.projectSampleRate = specification.projectSampleRate;
@@ -649,16 +703,41 @@ static ProcessingPlanPreparationResult prepareProcessingPlanImpl(
             }
             PreparedTrackRoute route;
             route.source = source;
+            route.sourceLatency = track.sourceLatency;
             if (track.automation) {
-                const auto& ramp = *track.automation;
-                route.automation = {1.0 / static_cast<double>(ramp.end.value),
-                                    mixer::prepareLinear(ramp.gain.linear(), ramp.pan)};
+                route.automation.prepare(*track.automation);
+                const auto capacity = route.automation.gainNodes.capacity() +
+                                      route.automation.panNodes.capacity();
+                if (!addPreparedArray(capacity, sizeof(mixer::PreparedTrackAutomation::Node)) ||
+                    preparedBytes > memoryBudgetBytes)
+                    return {nullptr, "Automation exceeds the processing budget"};
             }
             route.id = track.id;
             route.layout = track.clips.empty() && preparedSource != legacySources.end() &&
                                    preparedSource->channelCount == 2
                                ? media::AudioChannelLayout::stereo
                                : track.layout;
+            if (track.midiSchedule) {
+                const auto& schedule = *track.midiSchedule;
+                if (route.layout != media::AudioChannelLayout::stereo ||
+                    schedule.projectRate != specification.projectSampleRate)
+                    return {nullptr, "MIDI instrument requires stereo and the project time map"};
+                if (schedule.sound == midi::Sound::heritage && !schedule.muted) {
+                    if (!track.clips.empty() || source.isAvailable())
+                        return {nullptr, "Keep Heritage and audio clips on separate tracks"};
+                    if (specification.processingMode == processors::ProcessingMode::offline && !schedule.offline)
+                        return {nullptr, "LAB-S1 is disconnected. Load Heritage before offline export"};
+                    if (schedule.offline && processingSampleRate.hertz() != schedule.offline->sampleRate())
+                        return {nullptr, "Choose the project rate or enable high quality resampling for Heritage"};
+                }
+                if (!addPreparedArray(1, schedule.bytes() + sizeof(midi::Instrument)) ||
+                    preparedBytes > memoryBudgetBytes)
+                    return {nullptr, "MIDI exceeds the processing budget"};
+                route.instrument = std::make_shared<midi::Instrument>(
+                    track.midiSchedule, processingSampleRate, specification.processingMode);
+                route.sourceLatency = route.instrument->latency();
+                plan.duration.value = std::max(plan.duration.value, schedule.duration.value);
+            }
             route.clips.first = plan.clips.size();
             route.destinationBusIndex = destination;
             std::int64_t prefixMaximumEnd{};
@@ -753,9 +832,12 @@ static ProcessingPlanPreparationResult prepareProcessingPlanImpl(
             if (!error.empty()) {
                 return {nullptr, error};
             }
-            const PreparedLatencyRange chainLatency{
-                preparedRoute.inserts.latency,
-                preparedRoute.inserts.latency};
+            processors::ProcessingFrameCount combinedLatency;
+            if (!checkedLatencyAdd(preparedRoute.sourceLatency,
+                                   preparedRoute.inserts.latency, combinedLatency)) {
+                return {nullptr, "Prepared track latency overflow"};
+            }
+            const PreparedLatencyRange chainLatency{combinedLatency, combinedLatency};
             preparedRoute.preFaderTapLatency = chainLatency;
             preparedRoute.postFaderTapLatency = chainLatency;
             preparedRoute.mainOutputLatency = chainLatency;
@@ -874,51 +956,88 @@ static ProcessingPlanPreparationResult prepareProcessingPlanImpl(
                 busHasInput[destination] = hasInput ? 1 : 0;
             }
         };
-        for (const auto& track : plan.tracks) {
-            routeLatency(track.destinationBusIndex, track.mainOutputLatency);
-            for (std::size_t index = 0; index < plan.sends.size(); ++index) {
-                auto& send = plan.sends[index];
-                if (send.sourceKind == PreparedSendSourceKind::track &&
-                    send.sourceIndex ==
-                        static_cast<std::size_t>(&track - plan.tracks.data())) {
-                    send.sourceTapLatency =
-                        send.tapPoint == routing::SendTapPoint::preFaderPrePan
-                            ? track.preFaderTapLatency
-                            : track.postFaderTapLatency;
-                    routeLatency(send.destinationBusIndex,
-                                 send.sourceTapLatency);
+        const auto routeOutputs = [&](const auto& node) {
+            routeLatency(node.destinationBusIndex, node.mainOutputLatency);
+            const auto routeSends = [&](PreparedSendRange range, PreparedLatencyRange tap) {
+                for (std::size_t i = 0; i < range.count; ++i) {
+                    auto& send = plan.sends[range.first + i];
+                    send.sourceTapLatency = tap;
+                    routeLatency(send.destinationBusIndex, tap);
                 }
-            }
-        }
+            };
+            routeSends(node.preFaderSends, node.preFaderTapLatency);
+            routeSends(node.postFaderSends, node.postFaderTapLatency);
+        };
+        for (const auto& track : plan.tracks) routeOutputs(track);
         for (const auto busIndex : topologicalBuses) {
             auto& bus = plan.buses[busIndex];
             bus.inputLatency = busHasInput[busIndex]
                                    ? busInput[busIndex]
                                    : PreparedLatencyRange{};
+            if (compensate) bus.inputLatency.minimum = bus.inputLatency.maximum;
             if (!addLatency(bus.inputLatency, bus.inserts.latency,
                             bus.preFaderTapLatency)) {
                 return {nullptr, "Prepared bus latency overflow"};
             }
             bus.postFaderTapLatency = bus.preFaderTapLatency;
             bus.mainOutputLatency = bus.preFaderTapLatency;
-            routeLatency(bus.destinationBusIndex, bus.mainOutputLatency);
-            for (auto& send : plan.sends) {
-                if (send.sourceKind == PreparedSendSourceKind::bus &&
-                    send.sourceIndex == busIndex) {
-                    send.sourceTapLatency =
-                        send.tapPoint == routing::SendTapPoint::preFaderPrePan
-                            ? bus.preFaderTapLatency
-                            : bus.postFaderTapLatency;
-                    routeLatency(send.destinationBusIndex,
-                                 send.sourceTapLatency);
-                }
-            }
+            routeOutputs(bus);
         }
         plan.masterInputLatency =
             masterHasInput ? masterInput : PreparedLatencyRange{};
+        if (compensate) plan.masterInputLatency.minimum = plan.masterInputLatency.maximum;
         if (!addLatency(plan.masterInputLatency, plan.masterInserts.latency,
                         plan.masterOutputLatency)) {
             return {nullptr, "Prepared master latency overflow"};
+        }
+
+        // Inputs to each node now have a common target. Size the independent
+        // main and auxiliary histories before allocating any of their samples.
+        std::vector<std::size_t> delaySizes;
+        if (compensate) {
+            const auto prepareDelay = [&](auto& route, PreparedLatencyRange source) {
+                const auto target = route.destinationBusIndex == masterDestinationIndex
+                    ? plan.masterInputLatency.maximum.value
+                    : plan.buses[route.destinationBusIndex].inputLatency.maximum.value;
+                if (source.maximum.value > target) return false;
+                const auto frames = target - source.maximum.value;
+                if (frames == 0) return true;
+                if (frames > std::numeric_limits<std::size_t>::max() ||
+                    !addPreparedArray(1, sizeof(RouteDelayLine)) ||
+                    !addPreparedArray(static_cast<std::size_t>(frames), stereoSampleBytes))
+                    return false;
+                route.outputDelay = {static_cast<std::size_t>(frames), delaySizes.size()};
+                delaySizes.push_back(route.outputDelay.frames);
+                return true;
+            };
+            for (auto& track : plan.tracks)
+                if (!prepareDelay(track, track.mainOutputLatency))
+                    return {nullptr, "Track compensation size overflow"};
+            for (auto& bus : plan.buses)
+                if (!prepareDelay(bus, bus.mainOutputLatency))
+                    return {nullptr, "Bus compensation size overflow"};
+            for (auto& send : plan.sends)
+                if (!prepareDelay(send, send.sourceTapLatency))
+                    return {nullptr, "Send compensation size overflow"};
+
+            // Drain the declared processing delay after the source ends.
+            // Offline output is still exactly the requested half-open range.
+            // Effect tails of unknown or infinite length are not inferred.
+            const auto latency = plan.masterOutputLatency.maximum.value;
+            if (plan.duration.value > 0 && latency > 0) {
+                const auto ratio = exact::rateRatioForPreparation(
+                    plan.projectSampleRate.hertz(), processingSampleRate.hertz());
+                const auto extra = exact::divmod(
+                    exact::multiply({latency, 0}, ratio.numerator),
+                    exact::wide(ratio.denominator));
+                const auto end = static_cast<std::uint64_t>(plan.duration.value);
+                const auto roundUp = exact::zero(extra.remainder) ? 0U : 1U;
+                if (!ratio.valid || !extra.valid || !exact::fits64(extra.quotient) ||
+                    end > exact::maximumFrame - roundUp ||
+                    extra.quotient.words[0] > exact::maximumFrame - end - roundUp)
+                    return {nullptr, "Compensated project duration overflow"};
+                plan.duration.value += static_cast<std::int64_t>(extra.quotient.words[0] + roundUp);
+            }
         }
 
         std::array<AudibilityTrackInput, maximumPreparedTracks>
@@ -955,6 +1074,8 @@ static ProcessingPlanPreparationResult prepareProcessingPlanImpl(
         plan.runtimeMemoryBytes = preparedBytes;
         ProcessingPlanRuntime runtime{
             plan.buses.size(), plan.sends.size(), nodeCount, blockCapacity};
+        runtime.routeDelays.reserve(delaySizes.size());
+        for (auto frames : delaySizes) runtime.routeDelays.emplace_back(frames);
         runtime.processors.reserve(pendingProcessors.size());
         for (auto& pending : pendingProcessors) {
             runtime.processors.push_back(
@@ -980,9 +1101,10 @@ ProcessingPlanPreparationResult prepareProcessingPlan(
     std::span<const PreparedTrackView> sources,
     std::size_t blockCapacity,
     std::size_t memoryBudgetBytes,
-    const processors::IAudioProcessorFactory* processorFactory) noexcept {
+    const processors::IAudioProcessorFactory* processorFactory,
+    RouteLatencyCompensation compensation) noexcept {
     return prepareProcessingPlanImpl(specification, sources, {}, blockCapacity,
-                                     memoryBudgetBytes, processorFactory);
+                                     memoryBudgetBytes, processorFactory, compensation);
 }
 
 ProcessingPlanPreparationResult prepareProcessingPlanFromSources(
@@ -990,9 +1112,10 @@ ProcessingPlanPreparationResult prepareProcessingPlanFromSources(
     std::span<const PreparedSourceView> sources,
     std::size_t blockCapacity,
     std::size_t memoryBudgetBytes,
-    const processors::IAudioProcessorFactory* processorFactory) noexcept {
+    const processors::IAudioProcessorFactory* processorFactory,
+    RouteLatencyCompensation compensation) noexcept {
     return prepareProcessingPlanImpl(specification, {}, sources, blockCapacity,
-                                     memoryBudgetBytes, processorFactory);
+                                     memoryBudgetBytes, processorFactory, compensation);
 }
 
 } // namespace vitadaw::audio

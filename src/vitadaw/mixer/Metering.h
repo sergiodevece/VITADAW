@@ -9,7 +9,7 @@
 namespace vitadaw::mixer {
 
 inline constexpr std::size_t maximumMeteredTracks = 256;
-inline constexpr std::size_t maximumMeteredBuses = 64;
+inline constexpr std::size_t maximumMeteredBuses = 128;
 
 struct StereoPeak {
     float left{};

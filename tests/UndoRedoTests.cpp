@@ -177,7 +177,139 @@ void regionGainTests() {
           app.handle(Gain{{{1}},Mode::ramp,0,1,std::numeric_limits<float>::quiet_NaN()}).status==commands::CommandStatus::rejected &&
           app.history().currentStateToken()==token,"malformed gain rejected without history mutation");
 }
+void studioMixHistoryTests() {
+    using namespace commands;
+    Engine engine;
+    application::DawApplication app{engine,timeline::SampleRate{48000}};
+    auto ok = [&](Command c) {
+        const auto result=app.handle(c);
+        if (result.status!=CommandStatus::accepted) std::cerr<<result.message<<'\n';
+        check(result.status==CommandStatus::accepted,"studio mixer command");
+    };
+    ok(AddAudioTrack{"Track"});
+    // This fake device has no WAV fingerprints. Enable Studio for the mixer
+    // after constructing the fixture. The real JUCE import test covers Undo.
+    ok(ImportAudioToTrack{"test.wav",{1},{0}});
+    app.enableStudioMixHistory();
+    ok(AddBus{"Aux"});
+    ok(AddTrackSend{{1},{1},routing::SendTapPoint::postFaderPostPan,{-18}});
+    ok(MoveClip{{1},{10}});
+    const auto moved = app.history().currentStateToken();
+    const auto entries = app.history().size();
+    app.beginMixGesture();
+    for (int i=1;i<=12;++i) ok(SetTrackGain{{1},{-0.5F*i}});
+    app.endMixGesture();
+    check(app.history().size()==entries+1 && app.project().tracks()[0].mix.gain.value==-6 &&
+          app.undoLabel()=="history.mix","single fader drag must create one history entry");
+    ok(Undo{});
+    check(app.project().tracks()[0].mix.gain.value==0 && app.history().currentStateToken()==moved,
+          "undo drag returns to original token and gain");
+    ok(Undo{});
+    check(app.project().findClip({1})->projectStart.value==0,"prior clip edit survives mixer change");
+    ok(Redo{}); ok(Redo{});
+    check(app.project().tracks()[0].mix.gain.value==-6, "redo drag restores final gain");
+    ok(SetTrackPan{{1},{0.5F}});
+    ok(SetTrackMute{{1},true});
+    ok(SetTrackSolo{{1},true});
+    ok(SetBusGain{{1},{-4}});
+    ok(SetBusPan{{1},{-0.5F}});
+    ok(SetBusMute{{1},true});
+    ok(SetBusSolo{{1},true});
+    ok(SetSendLevel{{1},{-9}});
+    ok(SetSendMute{{1},true});
+    ok(SetMasterGain{{-2}});
+    const auto mixed = app.history().currentStateToken();
+    for (int i=0;i<10;++i) ok(Undo{});
+    check(app.project().tracks()[0].mix==mixer::TrackMixState{{-6},{}} &&
+          app.project().findBus({1})->mix==mixer::BusMixState{} &&
+          app.project().findSend({1})->mix==mixer::SendMixState{{-18},false} &&
+          app.project().masterMix().gain.value==0, "all mixer nodes restore independently");
+    for (int i=0;i<10;++i) ok(Redo{});
+    check(app.history().currentStateToken()==mixed && app.project().masterMix().gain.value==-2 &&
+          app.project().findSend({1})->mix==mixer::SendMixState{{-9},true} &&
+          app.project().findBus({1})->mix==mixer::BusMixState{{-4},{-0.5F},true,true} &&
+          app.project().tracks()[0].mix==mixer::TrackMixState{{-6},{0.5F},true,true},
+          "redo restores tracks, buses, sends, master");
+    engine.failCommit = true;
+    check(app.handle(Undo{}).status==CommandStatus::rejected && app.history().currentStateToken()==mixed &&
+          app.project().masterMix().gain.value==-2,"failed mixer undo preserves active state");
+    engine.failCommit = false;
+    ok(Undo{});
+    const auto prior=app.history().currentStateToken();
+    ok(SetMasterGain{{0}});
+    check(app.history().currentStateToken()==prior && app.canRedo(),"no-op keeps redo");
+    check(app.handle(SetMasterGain{{22}}).status==CommandStatus::rejected &&
+          app.history().currentStateToken()==prior && app.canRedo(),"invalid mixer edit leaves history intact");
+    app.beginMixGesture();
+    ok(SetMasterGain{{-3}}); ok(SetMasterGain{{0}});
+    app.endMixGesture();
+    check(app.history().currentStateToken()==prior,"drag returning to start leaves no dirty token");
+    ok(SetMasterGain{{-3}});
+    ok(SetMasterGain{{-4}});
+    ok(Undo{});
+    check(app.project().masterMix().gain.value==-3,"numeric edits remain discrete");
+    app.beginMixGesture();
+    ok(SetMasterGain{{-6}}); ok(Undo{}); ok(Redo{});
+    ok(SetMasterGain{{-7}});
+    app.endMixGesture();
+    ok(Undo{});
+    check(app.project().masterMix().gain.value==-6,
+          "undo then redo ends the earlier gesture even if a drag still owns focus");
+    std::cout << "PASS Studio mixer undo: gain gestures, pan, mute, solo, aux, send, master, rollback\n";
+}
+
+void studioRoutingHistoryTests() {
+    using namespace commands;
+    using Tap = routing::SendTapPoint;
+    using Out = routing::OutputDestination;
+    Engine engine;
+    application::DawApplication app{engine,timeline::SampleRate{48000}};
+    app.enableStudioMixHistory();
+    auto ok = [&](Command c) {
+        const auto result=app.handle(c);
+        if (result.status!=CommandStatus::accepted) std::cerr<<result.message<<'\n';
+        check(result.status==CommandStatus::accepted,"studio routing command");
+    };
+    ok(AddAudioTrack{"Track"});
+    const auto start = app.history().currentStateToken();
+    ok(AddBus{"A"});
+    ok(AddBus{"B"});
+    ok(SetTrackOutputDestination{{1},Out::toBus({1})});
+    ok(SetBusOutputDestination{{1},Out::toBus({2})});
+    ok(AddTrackSend{{1},{1},Tap::postFaderPostPan,{-18}});
+    ok(AddBusSend{{1},{2},Tap::preFaderPrePan,{-15}});
+    ok(SetSendRoute{{1},{2},Tap::preFaderPrePan});
+    const auto prior = app.history().currentStateToken();
+    check(app.handle(SetBusOutputDestination{{2},Out::toBus({1})}).status==CommandStatus::rejected &&
+          app.history().currentStateToken()==prior && app.project().findBus({2})->outputDestination==Out::master(),
+          "cycle rejection preserves topology and history");
+    ok(RemoveSend{{2}});
+    check(app.history().size()==9,"Studio bus and route edits are undoable");
+    for (int i=0;i<8;++i) ok(Undo{});
+    check(app.history().currentStateToken()==start &&
+          app.project().routing().buses().empty() && app.project().routing().sends().empty() &&
+          app.project().routing().findTrackRoute({1})->destination==Out::master(),
+          "routing undo restores track-only project");
+    for (int i=0;i<7;++i) ok(Redo{});
+    check(app.history().currentStateToken()==prior &&
+          app.project().findBus({1})->outputDestination==Out::toBus({2}) &&
+          app.project().findSend({1})->destination.value==2 &&
+          app.project().findSend({1})->tapPoint==Tap::preFaderPrePan &&
+          app.project().findSend({2})->mix.level.value==-15 &&
+          app.project().routing().findTrackRoute({1})->destination==Out::toBus({1}),
+          "redo restores send order, tap, level, directions and identities");
+    ok(Redo{});
+    check(!app.project().findSend({2}), "redo removes the same send");
+    ok(Undo{}); ok(Undo{}); ok(Undo{});
+    ok(AddBusSend{{1},{2},Tap::preFaderPrePan,{-3}});
+    check(!app.canRedo() && !app.project().findSend({2}) && app.project().findSend({3}),
+          "abandoned redo branch never recycles send IDs");
+    std::cout << "PASS Studio routing history: buses, outputs, sends and cycle protection\n";
+}
+
 void run() {
+    studioRoutingHistoryTests();
+    studioMixHistoryTests();
     regionGainTests();
     Engine engine;
     application::DawApplication app{engine, timeline::SampleRate{48000}};

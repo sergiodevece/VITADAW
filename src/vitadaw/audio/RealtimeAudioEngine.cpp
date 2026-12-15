@@ -1,4 +1,5 @@
 #include "vitadaw/audio/RealtimeAudioEngine.h"
+#include "vitadaw/midi/MidiInstrument.h"
 #include "vitadaw/audio/StereoAccumulator.h"
 #include "vitadaw/audio/TrackMixerProcessing.h"
 #include "vitadaw/audio/BusMixerProcessing.h"
@@ -11,6 +12,7 @@ namespace vitadaw::audio {
 
 void RealtimeAudioEngine::configure(PreparedProjectView project) noexcept {
     deviceUnavailable();
+    offlineInsertFailed_ = false;
     projectSampleRate_ = project.projectSampleRate;
     projectDuration_ = project.duration;
     trackMixCount_ = std::min(project.tracks.size(), maximumTrackCount);
@@ -33,9 +35,7 @@ void RealtimeAudioEngine::configure(PreparedProjectView project) noexcept {
     tracks_ = {legacyTracks_.data(), trackMixCount_};
     buses_ = {};
     sends_ = {};
-    sendIndexById_ = {};
     processors_ = {};
-    processorIndexById_ = {};
     order_ = {legacyOrder_.data(), trackMixCount_ + 1};
     masterInserts_ = {};
     processingFormat_ = {project.projectSampleRate,
@@ -58,9 +58,7 @@ void RealtimeAudioEngine::configure(PreparedProjectView project) noexcept {
     }
     busMixCount_ = 0;
     sendMixCount_ = 0;
-    parameterReadIndex_.store(0, std::memory_order_relaxed);
-    parameterWriteIndex_.store(0, std::memory_order_relaxed);
-    planGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    resetPlanQueue();
     clock_.prepare(project.duration);
     if (!prepareLegacyDeviceRate(project.projectSampleRate)) {
         deviceError();
@@ -76,14 +74,13 @@ void RealtimeAudioEngine::configure(PreparedProjectView project) noexcept {
 void RealtimeAudioEngine::configure(const PreparedProcessingPlan& plan,
                                     ProcessingPlanRuntime& runtime) noexcept {
     deviceUnavailable();
+    offlineInsertFailed_ = false;
     projectSampleRate_ = plan.projectSampleRate;
     projectDuration_ = plan.duration;
     tracks_ = plan.tracks;
     buses_ = plan.buses;
     sends_ = plan.sends;
-    sendIndexById_ = plan.sendIndexById;
     processors_ = plan.processors;
-    processorIndexById_ = plan.processorIndexById;
     order_ = plan.order;
     masterInserts_ = plan.masterInserts;
     processingFormat_ = plan.stereoProcessingFormat;
@@ -115,9 +112,7 @@ void RealtimeAudioEngine::configure(const PreparedProcessingPlan& plan,
                          ? plan.masterMix
                          : mixer::PreparedMasterMixState{});
     audibility_ = plan.audibility;
-    parameterReadIndex_.store(0, std::memory_order_relaxed);
-    parameterWriteIndex_.store(0, std::memory_order_relaxed);
-    planGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    resetPlanQueue();
     resetProcessors();
     clock_.prepare(plan.duration);
     baseClockFormat_ = plan.exactClock;
@@ -127,6 +122,193 @@ void RealtimeAudioEngine::configure(const PreparedProcessingPlan& plan,
     clearMeters();
     publishMeters();
     publishTransport();
+}
+
+namespace {
+constexpr auto missingIndex = std::numeric_limits<std::uint16_t>::max();
+static_assert(std::max({maximumPreparedTracks, maximumPreparedBuses,
+                        maximumPreparedSends, maximumPreparedProcessors}) < missingIndex);
+
+template<class Range, class Id>
+std::uint16_t previousIndex(const Range& range, Id id) noexcept {
+    const auto it = std::find_if(range.begin(), range.end(),
+        [id](const auto& entry) { return entry.id == id; });
+    return it == range.end() ? missingIndex
+                             : static_cast<std::uint16_t>(it - range.begin());
+}
+
+const processors::ProcessorState* processorState(
+    const ProcessingPlanSpecification& spec, processors::ProcessorInstanceId id) noexcept {
+    const auto find = [id](const processors::InsertChain& chain) {
+        const auto i = previousIndex(chain.processors, id);
+        return i == missingIndex ? nullptr : &chain.processors[i];
+    };
+    for (const auto& track : spec.tracks)
+        if (const auto* state = find(track.inserts)) return state;
+    for (const auto& bus : spec.buses)
+        if (const auto* state = find(bus.inserts)) return state;
+    return find(spec.masterInserts);
+}
+
+// The uncompensated runtime has no delay lines. The compensated runtime
+// transfers compatible rings by route ID using its precomputed lookup.
+template<class Runtime>
+void transferDelays(Runtime& next, const PreparedProcessingPlan& nextPlan,
+                    const PreparedProcessingPlan& previousPlan, Runtime& previous) noexcept {
+    if constexpr (requires { next.adoptRouteDelays(nextPlan, previousPlan, previous); })
+        next.adoptRouteDelays(nextPlan, previousPlan, previous);
+}
+} // namespace
+
+void RealtimeAudioEngine::resetPlanQueue() noexcept {
+    // Quiescent: replacing all render views also retires any unconsumed plans.
+    parameterReadIndex_.store(0, std::memory_order_relaxed);
+    parameterWriteIndex_.store(0, std::memory_order_relaxed);
+    controlPlan_ = plan_;
+    controlTracks_ = tracks_;
+    acknowledgedLivePlan_.store(publishedLivePlan_, std::memory_order_release);
+}
+
+std::uint64_t RealtimeAudioEngine::tryPublishLivePlan(
+    PreparedProcessingBundle& next,
+    const ProcessingPlanSpecification* previousSpecification,
+    const ProcessingPlanSpecification& nextSpecification) noexcept {
+    const auto& plan = next.plan;
+    const auto& format = plan.stereoProcessingFormat;
+    const auto clock = temporalContext_ ? temporalContext_->exactClock : baseClockFormat_;
+    if (deviceState() != DeviceProcessingState::operational ||
+        capture_.snapshot().phase != RecordingPhase::idle ||
+        publishedLivePlan_ == std::numeric_limits<std::uint64_t>::max() ||
+        publishedLivePlan_ - acknowledgedLivePlan() >= livePlanCapacity ||
+        &plan == controlPlan_ || !monitoringStagingPrepared_ ||
+        plan.projectSampleRate != projectSampleRate_ ||
+        plan.blockCapacity != blockCapacity_ || format.mode != processingFormat_.mode ||
+        format.sampleRate != processingFormat_.sampleRate ||
+        !plan.exactClock.valid || !processingPlanSupportsClock(plan, clock) ||
+        plan.tracks.size() > maximumTrackCount || plan.buses.size() > maximumBusCount ||
+        plan.sends.size() > maximumPreparedSends || plan.processors.size() > maximumPreparedProcessors)
+        return 0;
+
+    // Immutable descriptors only. The previous runtime can be rendering,
+    // or itself still waiting in the FIFO. Never inspect it on control.
+    auto& transfer = livePlans_[publishedLivePlan_ % livePlanCapacity];
+    transfer.bundle = &next;
+    for (std::size_t i = 0; i < plan.tracks.size(); ++i) {
+        const auto id = plan.tracks[i].id;
+        const auto old = transfer.tracks[i] = previousIndex(controlTracks_, id);
+        // Control owns the new bundle. Retain the same renderer across
+        // unrelated edits without reading any mutable voice data. Musical map
+        // edits use a stopped, joint plan/context commit, never this FIFO.
+        if (old == missingIndex || !controlTracks_[old].instrument ||
+            !plan.tracks[i].instrument || !previousSpecification) continue;
+        const auto before = previousIndex(previousSpecification->tracks, id);
+        const auto after = previousIndex(nextSpecification.tracks, id);
+        if (before == missingIndex || after == missingIndex) continue;
+        const auto& a = previousSpecification->tracks[before].midiSchedule;
+        const auto& b = nextSpecification.tracks[after].midiSchedule;
+        if (a && b && !a->offline && !b->offline && a->port == b->port &&
+            a->sound == b->sound && a->muted == b->muted && a->grant == b->grant &&
+            a->duration == b->duration &&
+            std::equal(a->events.begin(),a->events.end(),b->events.begin(),b->events.end(),
+                [](const midi::Scheduled& x,const midi::Scheduled& y) noexcept {
+                    return exact::comparePositions(x.at,y.at)==0 &&
+                        x.message.kind==y.message.kind && x.message.number==y.message.number &&
+                        x.message.channel==y.message.channel && x.message.value==y.message.value;
+                }))
+            next.plan.tracks[i].instrument = controlTracks_[old].instrument;
+    }
+    for (std::size_t i = 0; i < plan.buses.size(); ++i)
+        transfer.buses[i] = controlPlan_ ? previousIndex(controlPlan_->buses, plan.buses[i].id)
+                                         : missingIndex;
+    for (std::size_t i = 0; i < plan.sends.size(); ++i)
+        transfer.sends[i] = controlPlan_ ? previousIndex(controlPlan_->sends, plan.sends[i].id)
+                                         : missingIndex;
+    for (std::size_t i = 0; i < plan.processors.size(); ++i) {
+        transfer.processors[i] = missingIndex;
+        if (!controlPlan_ || !previousSpecification) continue;
+        const auto& item = plan.processors[i];
+        const auto index = previousIndex(controlPlan_->processors, item.id);
+        if (index == missingIndex) continue;
+        const auto& previous = controlPlan_->processors[index];
+        const auto* oldState = processorState(*previousSpecification, item.id);
+        const auto* newState = processorState(nextSpecification, item.id);
+        if (previous.format.channelLayout == item.format.channelLayout &&
+            previous.latency == item.latency && oldState && newState && *oldState == *newState)
+            transfer.processors[i] = index;
+    }
+
+    const auto ticket = publishedLivePlan_ + 1;
+    if (!enqueueParameter(LivePlanCommand{ticket})) return 0;
+    publishedLivePlan_ = ticket;
+    controlPlan_ = &plan;
+    controlTracks_ = plan.tracks;
+    return ticket;
+}
+
+void RealtimeAudioEngine::applyLivePlan(std::uint64_t ticket) noexcept {
+    const auto& transfer = livePlans_[(ticket - 1) % livePlanCapacity];
+    const auto& next = transfer.bundle->plan;
+    auto& nextRuntime = transfer.bundle->runtime;
+    const auto rate = processingFormat_.sampleRate;
+    for (std::size_t i = 0; i < next.tracks.size(); ++i) {
+        const auto old = transfer.tracks[i];
+        const auto& track = next.tracks[i];
+        if (old == missingIndex) nextTrackMix_[i].reset(track.source.mix);
+        else {
+            nextTrackMix_[i] = trackMix_[old];
+            nextTrackMix_[i].setTarget(track.source.mix, rate);
+        }
+        meterTrackIds_[i] = track.id;
+    }
+    for (std::size_t i = 0; i < next.buses.size(); ++i) {
+        const auto old = transfer.buses[i];
+        const auto& bus = next.buses[i];
+        if (old == missingIndex) nextBusMix_[i].reset(bus.mix);
+        else {
+            nextBusMix_[i] = busMix_[old];
+            nextBusMix_[i].setTarget(bus.mix, rate);
+        }
+        meterBusIds_[i] = bus.id;
+    }
+    if (runtime_) {
+        for (std::size_t i = 0; i < next.sends.size(); ++i) {
+            const auto old = transfer.sends[i];
+            if (old == missingIndex) continue;
+            nextRuntime.sendMix[i] = runtime_->sendMix[old];
+            nextRuntime.sendMix[i].setTarget(next.sends[i].mix, rate);
+        }
+        // Swap in-place. The displaced, freshly prepared instances and delay
+        // buffers travel back with the retired bundle, never destroyed here.
+        static_assert(std::is_nothrow_swappable_v<ProcessorRuntime>);
+        for (std::size_t i = 0; i < next.processors.size(); ++i) {
+            const auto old = transfer.processors[i];
+            if (old != missingIndex)
+                std::swap(nextRuntime.processors[i], runtime_->processors[old]);
+        }
+        transferDelays(nextRuntime, next, *plan_, *runtime_);
+    }
+
+    tracks_ = next.tracks;
+    buses_ = next.buses;
+    sends_ = next.sends;
+    processors_ = next.processors;
+    order_ = next.order;
+    masterInserts_ = next.masterInserts;
+    runtime_ = &nextRuntime;
+    plan_ = &next;
+    trackMixCount_ = tracks_.size();
+    busMixCount_ = buses_.size();
+    sendMixCount_ = sends_.size();
+    std::copy_n(nextTrackMix_.begin(), trackMixCount_, trackMix_.begin());
+    std::copy_n(nextBusMix_.begin(), busMixCount_, busMix_.begin());
+    masterMix_.setTarget(next.masterMix, rate);
+    audibility_ = next.audibility;
+    projectDuration_ = next.duration;
+    clock_.updateContentDuration(next.duration);
+    appliedLivePlanCount_.fetch_add(1, std::memory_order_release);
+    // Last access to the old runtime and the transfer slot precedes this
+    // release. The producer may immediately reclaim both after acquire.
+    acknowledgedLivePlan_.store(ticket, std::memory_order_release);
 }
 
 bool RealtimeAudioEngine::prepareDeviceBlockCapacity(std::size_t capacity) noexcept {
@@ -495,47 +677,33 @@ AudioControlRequestResult RealtimeAudioEngine::tryRequestSeek(
 bool RealtimeAudioEngine::tryUpdateTrackMix(
     tracks::TrackId track, mixer::PreparedTrackMixState mix,
     PreparedAudibilityState audibility) noexcept {
-    const auto exists = std::any_of(
-        tracks_.begin(), tracks_.begin() + trackMixCount_,
-        [track](const auto& candidate) { return candidate.id == track; });
-    if (!track.isValid() || !exists || !mix.isValid()) {
-        return false;
-    }
-    const auto found = std::find_if(
-        tracks_.begin(), tracks_.begin() + trackMixCount_,
-        [track](const auto& candidate) { return candidate.id == track; });
-    return enqueueParameter(TrackMixCommand{
-        static_cast<std::size_t>(found - tracks_.begin()), mix, audibility});
+    if (!track.isValid() || !mix.isValid()) return false;
+    const auto index = previousIndex(controlTracks_, track);
+    if (index == missingIndex) return false;
+    return enqueueParameter(TrackMixCommand{index, mix, audibility});
 }
 
 bool RealtimeAudioEngine::tryUpdateBusMix(
     routing::BusId bus, mixer::PreparedBusMixState mix,
     PreparedAudibilityState audibility) noexcept {
-    if (!bus.isValid() || !mix.isValid()) {
-        return false;
-    }
-    const auto found = std::find_if(
-        buses_.begin(), buses_.begin() + busMixCount_,
-        [bus](const auto& candidate) { return candidate.id == bus; });
-    if (found == buses_.begin() + busMixCount_) {
-        return false;
-    }
-    return enqueueParameter(BusMixCommand{
-        static_cast<std::size_t>(found - buses_.begin()), mix, audibility});
+    if (!bus.isValid() || !mix.isValid() || !controlPlan_) return false;
+    const auto index = previousIndex(controlPlan_->buses, bus);
+    if (index == missingIndex) return false;
+    return enqueueParameter(BusMixCommand{index, mix, audibility});
 }
 
 bool RealtimeAudioEngine::tryUpdateSendMix(
     routing::SendId send, mixer::PreparedSendMixState mix) noexcept {
-    if (!send.isValid() || !mix.isValid() || runtime_ == nullptr) {
+    if (!send.isValid() || !mix.isValid() || controlPlan_ == nullptr) {
         return false;
     }
     const auto found = std::lower_bound(
-        sendIndexById_.begin(), sendIndexById_.end(), send,
+        controlPlan_->sendIndexById.begin(), controlPlan_->sendIndexById.end(), send,
         [](const auto& candidate, const auto value) {
             return candidate.id < value;
         });
-    if (found == sendIndexById_.end() || found->id != send ||
-        found->denseIndex >= sendMixCount_) {
+    if (found == controlPlan_->sendIndexById.end() || found->id != send ||
+        found->denseIndex >= controlPlan_->sends.size()) {
         return false;
     }
     return enqueueParameter(SendMixCommand{found->denseIndex, mix});
@@ -548,20 +716,20 @@ bool RealtimeAudioEngine::tryUpdateMasterMix(
 
 bool RealtimeAudioEngine::tryUpdateProcessorBypass(
     processors::ProcessorInstanceId processor, bool bypassed) noexcept {
-    if (!processor.isValid() || runtime_ == nullptr) {
+    if (!processor.isValid() || controlPlan_ == nullptr) {
         return false;
     }
     const auto found = std::lower_bound(
-        processorIndexById_.begin(), processorIndexById_.end(), processor,
+        controlPlan_->processorIndexById.begin(), controlPlan_->processorIndexById.end(), processor,
         [](const auto& candidate, const auto value) {
             return candidate.id < value;
         });
-    if (found == processorIndexById_.end() || found->id != processor ||
-        found->denseIndex >= runtime_->processors.size()) {
+    if (found == controlPlan_->processorIndexById.end() || found->id != processor ||
+        found->denseIndex >= controlPlan_->processors.size()) {
         return false;
     }
     return enqueueParameter(ProcessorBypassCommand{
-        planGeneration_.load(std::memory_order_acquire), found->denseIndex,
+        found->denseIndex,
         bypassed});
 }
 
@@ -571,20 +739,20 @@ bool RealtimeAudioEngine::tryUpdateProcessorParameter(
     std::uint32_t frameOffset) noexcept {
     if (!processor.isValid() || !parameter.isValid() ||
         !std::isfinite(preparedValue) || frameOffset != 0 ||
-        runtime_ == nullptr) {
+        controlPlan_ == nullptr) {
         return false;
     }
     const auto found = std::lower_bound(
-        processorIndexById_.begin(), processorIndexById_.end(), processor,
+        controlPlan_->processorIndexById.begin(), controlPlan_->processorIndexById.end(), processor,
         [](const auto& candidate, const auto value) {
             return candidate.id < value;
         });
-    if (found == processorIndexById_.end() || found->id != processor ||
-        found->denseIndex >= runtime_->processors.size()) {
+    if (found == controlPlan_->processorIndexById.end() || found->id != processor ||
+        found->denseIndex >= controlPlan_->processors.size()) {
         return false;
     }
     return enqueueParameter(ProcessorParameterCommand{
-        planGeneration_.load(std::memory_order_acquire), found->denseIndex,
+        found->denseIndex,
         parameter, preparedValue, frameOffset});
 }
 
@@ -756,6 +924,7 @@ void RealtimeAudioEngine::processBlock(ConstAudioBlockView input,
         constexpr std::size_t maximumTemporalSubBlockFrames = 1024;
         const auto capacityCount = std::min(
             {blockCapacity_, output.frameCount - offset,
+             runtime_ ? maximumTemporalSubBlockFrames : legacyPositions_.size(),
              maximumTemporalSubBlockFrames});
         const auto count = clock_.continuousFramesAvailable(capacityCount);
         processSubBlock(output, offset, count);
@@ -813,7 +982,9 @@ void RealtimeAudioEngine::consumeParameterCommands(
         std::visit(
             [this, deviceSampleRate](const auto& value) noexcept {
                 using T = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<T, TrackMixCommand>) {
+                if constexpr (std::is_same_v<T, LivePlanCommand>) {
+                    applyLivePlan(value.ticket);
+                } else if constexpr (std::is_same_v<T, TrackMixCommand>) {
                     if (value.trackIndex < trackMixCount_) {
                         trackMix_[value.trackIndex].setTarget(value.mix,
                                                               deviceSampleRate);
@@ -837,8 +1008,6 @@ void RealtimeAudioEngine::consumeParameterCommands(
                 } else if constexpr (
                     std::is_same_v<T, ProcessorBypassCommand>) {
                     if (runtime_ != nullptr &&
-                        value.planGeneration ==
-                            planGeneration_.load(std::memory_order_acquire) &&
                         value.processorIndex < runtime_->processors.size()) {
                         runtime_->processors[value.processorIndex].bypassed =
                             value.bypassed;
@@ -846,8 +1015,6 @@ void RealtimeAudioEngine::consumeParameterCommands(
                 } else if constexpr (
                     std::is_same_v<T, ProcessorParameterCommand>) {
                     if (runtime_ != nullptr &&
-                        value.planGeneration ==
-                            planGeneration_.load(std::memory_order_acquire) &&
                         value.processorIndex < runtime_->processors.size()) {
                         runtime_->processors[value.processorIndex]
                             .instance->applyParameter(
@@ -939,6 +1106,18 @@ void RealtimeAudioEngine::processSubBlock(
         return;
     }
 
+    // A soft seek notifies processors without resetting their bypass history.
+    // Suppress its old pipeline contents while the destination is primed.
+    // Pause and loop wrap deliberately retain the continuous signal path.
+    if (processorDiscontinuity_ == processors::TemporalDiscontinuity::hardDiscontinuity ||
+        processorDiscontinuity_ == processors::TemporalDiscontinuity::seek) {
+        for (auto& delay : runtime_->routeDelays) delay.reset();
+        runtime_->seekPreroll =
+            processorDiscontinuity_ == processors::TemporalDiscontinuity::seek &&
+            plan_->compensation == RouteLatencyCompensation::enabled
+                ? plan_->masterOutputLatency.maximum.value : 0;
+    }
+
     const processors::ProcessorProcessContext context{
         {positions[0].approximate()}, processingFormat_.sampleRate, validFrames,
         processingFormat_.mode, true, processorDiscontinuity_};
@@ -972,6 +1151,16 @@ void RealtimeAudioEngine::processSubBlock(
                     scratch.first.right[frame] = rendered.right;
                 }
             }
+            if (route.instrument)
+                route.instrument->render(scratch.first.left.data(), scratch.first.right.data(),
+                                         positions, validFrames, processorDiscontinuity_);
+            // Raw capture has already branched. Invert linked audio once,
+            // before the first insert and both send taps. No added latency.
+            for (std::size_t frame=0; frame<validFrames; ++frame) {
+                const auto sign=trackMix_[step.index].nextPolarity();
+                scratch.first.left[frame]*=sign;
+                scratch.first.right[frame]*=sign;
+            }
             const auto processed = processInsertChain(route.inserts, context);
             for (std::size_t frame = 0; frame < validFrames; ++frame) {
                 const StereoSample rendered{
@@ -979,16 +1168,16 @@ void RealtimeAudioEngine::processSubBlock(
                     processed.channelCount == 1 ? processed.left[frame]
                                                 : processed.right[frame]};
                 auto mix = trackMix_[step.index].next();
-                if (route.automation.reciprocalEnd > 0.0)
+                if (route.automation.active())
                     mix = route.automation.apply(mix, positions[frame].approximate());
                 const auto preTap = makeTrackPreFaderPrePanTap(
                     rendered, static_cast<std::uint32_t>(processed.channelCount));
                 const auto postTap = makeTrackPostFaderPostPanTap(
                     rendered, static_cast<std::uint32_t>(processed.channelCount),
                     mix);
-                const auto contribution = audibility_.trackIsAudible(step.index)
-                                              ? postTap
-                                              : StereoSample{};
+                auto contribution = audibility_.trackIsAudible(step.index)
+                                        ? postTap : StereoSample{};
+                runtime_->compensate(route.outputDelay, contribution.left, contribution.right);
                 const auto meterSample =
                     audibility_.trackMeterIsAudible(step.index)
                         ? postTap
@@ -1026,9 +1215,10 @@ void RealtimeAudioEngine::processSubBlock(
                 const auto preTap = makeBusPreFaderPreBalanceTap(input);
                 const auto postTap =
                     makeBusPostFaderPostBalanceTap(input, mix);
-                const auto contribution = audibility_.busIsAudible(step.index)
-                                              ? postTap
-                                              : StereoSample{};
+                auto contribution = audibility_.busIsAudible(step.index)
+                                        ? postTap : StereoSample{};
+                runtime_->compensate(buses_[step.index].outputDelay,
+                                     contribution.left, contribution.right);
                 const auto meterSample =
                     audibility_.busMeterIsAudible(step.index)
                         ? postTap
@@ -1061,6 +1251,10 @@ void RealtimeAudioEngine::processSubBlock(
             for (std::size_t frame = 0; frame < validFrames; ++frame) {
                 StereoSample mixed{processed.left[frame],
                                    processed.right[frame]};
+                if (runtime_->seekPreroll != 0) {
+                    --runtime_->seekPreroll;
+                    mixed = {};
+                }
                 const auto click = renderMetronomeSample(frame);
                 mixed.left += click;
                 mixed.right += click;
@@ -1098,8 +1292,11 @@ void RealtimeAudioEngine::processLegacySubBlock(
         if (step.kind == ProcessingStepKind::track) {
             const auto& route = tracks_[step.index];
             for (std::size_t frame = 0; frame < validFrames; ++frame) {
-                const auto rendered = renderTrackAtDspPosition(
+                auto rendered = renderTrackAtDspPosition(
                     route.source, positions[frame], projectSampleRate_);
+                const auto sign=trackMix_[step.index].nextPolarity();
+                rendered.left*=sign;
+                rendered.right*=sign;
                 const auto mix = trackMix_[step.index].next();
                 const auto postTap = makeTrackPostFaderPostPanTap(
                     rendered, route.source.channelCount, mix);
@@ -1180,6 +1377,7 @@ RealtimeAudioEngine::processInsertChain(
                 output);
         }
         if (status == processors::ProcessStatus::failed) {
+            if (context.mode == processors::ProcessingMode::offline) offlineInsertFailed_ = true;
             for (std::size_t channel = 0; channel < current.channelCount;
                  ++channel) {
                 std::fill_n(outputChannels[channel], context.frameCount, 0.0F);
@@ -1194,6 +1392,7 @@ RealtimeAudioEngine::processInsertChain(
 }
 
 void RealtimeAudioEngine::resetProcessors() noexcept {
+    for (const auto& track : tracks_) if (track.instrument) track.instrument->reset();
     if (runtime_ != nullptr) {
         for (auto& processor : runtime_->processors) {
             processor.instance->reset();
@@ -1210,19 +1409,23 @@ void RealtimeAudioEngine::distributeSends(PreparedSendRange range,
         const auto sendIndex = range.first + offset;
         const auto& send = sends_[sendIndex];
         const auto sendMix = runtime_->sendMix[send.runtimeIndex].next();
-        if (sendMix.muted ||
-            !audibility_.sendIsAudible(send.audibilityIndex)) {
-            continue;
-        }
+        const bool open = !sendMix.muted && audibility_.sendIsAudible(send.audibilityIndex);
+        if (!open && send.outputDelay.frames == 0) continue;
+        // A closed send must still advance a delayed branch with zeros.
+        auto contribution = open ? StereoSample{tap.left * sendMix.linearGain,
+                                                tap.right * sendMix.linearGain}
+                                 : StereoSample{};
+        runtime_->compensate(send.outputDelay, contribution.left, contribution.right);
         auto& destination = runtime_->buses[send.destinationBufferIndex];
-        destination.left[frame] += tap.left * sendMix.linearGain;
-        destination.right[frame] += tap.right * sendMix.linearGain;
+        destination.left[frame] += contribution.left;
+        destination.right[frame] += contribution.right;
     }
 }
 
 void RealtimeAudioEngine::advanceSmoothers(std::size_t frameCount) noexcept {
     for (std::size_t frame = 0; frame < frameCount; ++frame) {
         for (std::size_t index = 0; index < trackMixCount_; ++index) {
+            static_cast<void>(trackMix_[index].nextPolarity());
             static_cast<void>(trackMix_[index].next());
         }
         for (std::size_t index = 0; index < busMixCount_; ++index) {
@@ -1561,12 +1764,14 @@ void RealtimeAudioEngine::consumeCommands() noexcept {
                 clearMetronomeRuntime();
             } else if (queued.type == CommandType::pause) {
                 clock_.pause();
+                for (const auto& track : tracks_) if (track.instrument) track.instrument->reset();
                 // Pause cancels already-started click tails, but deliberately
                 // preserves an unrendered musical boundary obligation. Stop
                 // and Seek clear both voices and pending state.
                 clearMetronomeVoices();
             } else if (queued.type == CommandType::seek) {
                 if (clock_.seek(queued.target)) {
+                    for (const auto& track : tracks_) if (track.instrument) track.instrument->reset();
                     processorDiscontinuity_ =
                         processors::TemporalDiscontinuity::seek;
                     clearMetronomeRuntime();
@@ -1741,10 +1946,10 @@ void RealtimeAudioEngine::resolveCommandsThrough(
 }
 
 bool RealtimeAudioEngine::hasPreparedAudio() const noexcept {
-    return std::any_of(tracks_.begin(), tracks_.begin() + trackMixCount_,
+    return std::any_of(controlTracks_.begin(), controlTracks_.end(),
                        [this](const auto& track) {
-                           return track.source.isAvailable() ||
-                                  (plan_ != nullptr && track.clips.count != 0);
+                           return track.instrument || track.source.isAvailable() ||
+                                  (controlPlan_ != nullptr && track.clips.count != 0);
                        });
 }
 

@@ -13,6 +13,7 @@
 namespace vitadaw::platform::juce_adapter {
 
 class AudioStatusComponent;
+bool checkStudioDemo(commands::ICommandDispatcher&,application::DawApplication&,const juce::File&);
 bool checkDesktopViews(commands::ICommandDispatcher&,application::DawApplication&,const juce::File&);
 
 class MainWindow final : public juce::DocumentWindow {

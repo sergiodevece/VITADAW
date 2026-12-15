@@ -10,7 +10,7 @@ import sys
 import tempfile
 import wave
 
-def samples(path):
+def samples(path, extra=0):
     raw = path.read_bytes()
     assert raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
     pos = 12
@@ -21,8 +21,8 @@ def samples(path):
             tag, channels, hz, _, _, bits = struct.unpack_from("<HHIIHH", raw, pos)
             assert tag in (3, 65534) and channels == 2 and hz == 48000 and bits == 32
         if kind == b"data":
-            assert length == 8 * frames
-            return struct.unpack_from(f"<{2 * frames}f", raw, pos)
+            assert length == 8 * (frames + extra)
+            return struct.unpack_from(f"<{2 * (frames + extra)}f", raw, pos)
         pos += length + length % 2
     raise AssertionError("missing data")
 
@@ -68,6 +68,19 @@ with tempfile.TemporaryDirectory(prefix="VitaDAW FX test ") as temp:
     error = max(abs(a - b) for a, b in zip(y, z))
     print('peak_delta', peak_delta, 'state_max_error', error, 'latency', changed['latency'])
     assert error < 1e-5
+    padded = root / 'padded.wav'
+    extended = call('dry tail', output=str(padded), bypass=True, tailSeconds=2, **opts)
+    assert extended['frames']==frames+96000 and extended['tailFrames']==96000
+    pad = samples(padded,96000)
+    assert pad[:2*frames]==x and not any(pad[2*frames:])
+    future = root / 'wet extended.wav'
+    call('wet tail',output=str(future),tailSeconds=1,state=changed['state'],**opts)
+    full=samples(future,48000)
+    assert all(map(math.isfinite,full)) and max(abs(a-b) for a,b in zip(z,full))<1e-5
+    for i, bad in enumerate((-1,11,0.5,'1',True,2**40)):
+        rejected=root/'reject.wav'
+        call(f'tail invalid {i}',False,output=str(rejected),tailSeconds=bad,**opts)
+        assert not rejected.exists()
     call('refuse overwrite', False, output=str(wet), **opts)
     assert samples(wet) == y
     call('refuse source', False, output=str(source), **opts)

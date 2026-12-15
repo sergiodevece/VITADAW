@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vitadaw/clips/AudioClip.h"
+#include "vitadaw/midi/MidiRegion.h"
 #include "vitadaw/mixer/TrackAutomation.h"
 #include <optional>
 #include "vitadaw/processors/ProcessorState.h"
@@ -27,6 +28,9 @@ struct AudioTrack {
     mixer::TrackMixState mix;
     processors::InsertChain inserts;
     std::optional<mixer::TrackAutomation> automation{};
+    std::uint8_t colour{}; // 0 = automatic, 1..8 = Studio palette
+
+    std::optional<midi::Region> midiRegion{};
 
     [[nodiscard]] bool hasAudio() const noexcept { return !clips.empty(); }
     bool operator==(const AudioTrack&) const = default;

@@ -84,6 +84,7 @@ bool same(const audio::RealtimeAudioEngine::TemporalCheckpoint& a,
         a.metronomeLevel == b.metronomeLevel &&
         a.pendingMetronomeBoundary == b.pendingMetronomeBoundary;
 }
+#include "CreativePlayback.inc"
 int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI initialiseJuce;
     check(argc == 2, "case required");
@@ -99,6 +100,7 @@ int main(int argc, char** argv) {
               "real processBlock confirms consumer");
     } else {
         application::DawApplication app{adapter, timeline::SampleRate{48000}};
+        if(test=="creative") {creativePlayback(adapter,app);return 0;}
         if (test == "lifetime") {
             check(Access::open(adapter, 44100), "empty project device-rate replacement");
             Access::engine(adapter).deviceUnavailable();

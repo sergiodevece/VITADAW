@@ -3,6 +3,8 @@
 #include "vitadaw/audio/AudioPreparationPolicy.h"
 #include <array>
 #include <new>
+#include <utility>
+#include <vector>
 
 namespace vitadaw::application {
 using namespace persistence;
@@ -40,6 +42,15 @@ PersistenceResult DawApplication::saveProject(std::filesystem::path path,
         if (source.media.originalPath == path)
             return {PersistenceCode::mediaChanged, PersistencePhase::validate};
     const auto token = session_.history.currentStateToken();
+    // The encoder captures every live effect into a copy. Fence each permit
+    // before encoding, so a change during capture or disk I/O remains dirty.
+    // Failed writes and recovery copies never acknowledge an edit.
+    std::vector<std::pair<std::shared_ptr<const processors::ExternalEffectEdits>,
+                          std::uint64_t>> revisions;
+    if (mode != Mode::recoveryCopy)
+        session_.visitExternalEdits([&](const auto& edits) {
+            revisions.emplace_back(edits, edits->revision());
+        });
     auto encoded = serializeProject(session_.project, path);
     if (!encoded.result.success()) return std::move(encoded.result);
     // Path/token are fully staged before native replace. On durabilityUncertain
@@ -49,6 +60,7 @@ PersistenceResult DawApplication::saveProject(std::filesystem::path path,
     if (!result.success() || mode == Mode::recoveryCopy) return result;
     session_.projectFilePath.swap(path);
     session_.savedStateToken = token;
+    for (const auto& [edits, captured] : revisions) edits->acknowledge(captured);
     return {};
 }
 
@@ -89,7 +101,7 @@ PersistenceResult DawApplication::loadProject(const commands::LoadProject& reque
     waveform::WaveformCache candidateWaveforms;
     resources.reserve(data.sources.size());
     std::size_t candidateBytes{};
-    constexpr std::size_t budget = 512U * 1024U * 1024U;
+    constexpr std::size_t budget = audio::residentAudioBudgetBytes;
     for (auto& source : data.sources) {
         std::array<std::filesystem::path, 3> paths;
         if (source.media.projectRelativePath)

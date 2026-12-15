@@ -9,6 +9,7 @@ namespace vitadaw::platform::juce_adapter {
 class AudioSettingsComponent final : public juce::Component {
 public:
     AudioSettingsComponent(commands::ICommandDispatcher&, application::DawApplication&);
+    void paint(juce::Graphics& g) override { g.fillAll(juce::Colour{0xff171e26}); }
     void resized() override;
     void updateAvailability();
 

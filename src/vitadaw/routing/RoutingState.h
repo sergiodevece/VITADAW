@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace vitadaw::project { class ProjectState; }
+namespace vitadaw::history { class UndoableOperation; }
 namespace vitadaw::routing {
 
 struct BusId {
@@ -49,6 +50,7 @@ struct AudioBus {
     mixer::BusMixState mix;
     OutputDestination outputDestination{OutputDestination::master()};
     processors::InsertChain inserts;
+    bool operator==(const AudioBus&) const = default;
 };
 
 struct TrackRoute {
@@ -125,6 +127,7 @@ public:
 
 private:
     friend class vitadaw::project::ProjectState;
+    friend class vitadaw::history::UndoableOperation;
     std::vector<AudioBus> buses_;
     std::vector<TrackRoute> trackRoutes_;
     std::vector<SendRoute> sends_;

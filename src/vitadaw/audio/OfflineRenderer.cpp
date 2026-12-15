@@ -1,6 +1,8 @@
 #include "vitadaw/audio/OfflineRenderer.h"
+#include "vitadaw/midi/MidiExport.h"
 
 #include "vitadaw/audio/RealtimeAudioEngine.h"
+#include "vitadaw/audio/OfflineSampleRateConverter.h"
 
 #include <algorithm>
 #include <array>
@@ -62,6 +64,10 @@ std::optional<std::size_t> offlineRenderOutputFrameCount(
     const OfflineRenderRequest& request,
     timeline::SampleRate projectRate) noexcept {
     if (!validRequest(request) || !projectRate.isValid()) return std::nullopt;
+    if (request.highQualityResampling) {
+        const double step = projectRate.hertz() / request.sampleRate.hertz();
+        if (step < 1.0/48.0 || step > 48.0) return std::nullopt;
+    }
     const auto projectFrames = static_cast<long double>(
         request.endSample.value - request.startSample.value);
     const auto frames = std::ceil(
@@ -97,7 +103,11 @@ OfflineRenderStreamResult renderOfflineBlocks(
     const timeline::DeviceFrameCount totalCount{
         static_cast<std::uint64_t>(totalFrames)};
 
-    specification.processingSampleRate = request.sampleRate;
+    const bool convert = request.highQualityResampling && request.sampleRate != specification.projectSampleRate;
+    const auto engineRate = convert ? specification.projectSampleRate : request.sampleRate;
+    const auto engineFrames = convert ?
+        static_cast<std::size_t>(request.endSample.value-request.startSample.value) : totalFrames;
+    specification.processingSampleRate = engineRate;
     specification.processingMode = processors::ProcessingMode::offline;
     auto preparation = prepareProcessingPlanFromSources(
         specification, sources, request.processingBlockSize,
@@ -139,15 +149,28 @@ OfflineRenderStreamResult renderOfflineBlocks(
             }
         }
 
+        std::optional<detail::OfflineSampleRateConverter> converter;
+        if (convert)
+            converter.emplace(engineRate.hertz(),request,totalFrames,consumer,callbacks);
+        // D is measured at the offline engine rate, including source, route
+        // and master processing. Consume D frames first, then deliver exactly
+        // N frames to the converter or writer. Separate counters avoid N+D
+        // overflow and keep progress independent of internal priming.
+        std::uint64_t priming = request.trimProcessingLatency && hasRenderableTimeline
+            ? preparation.prepared->plan.masterOutputLatency.maximum.value : 0;
         std::size_t completed{};
-        while (completed < totalFrames) {
-            if (cancelled(callbacks)) {
-                return {OfflineRenderStatus::cancelled,
-                        {static_cast<std::uint64_t>(completed)}, totalCount,
-                        "Offline render cancelled"};
-            }
-            const auto count = std::min(request.processingBlockSize,
-                                        totalFrames - completed);
+        const auto failure = [&](OfflineRenderStatus status) -> OfflineRenderStreamResult {
+            const auto delivered = converter ? converter->delivered() : completed;
+            return {status, {static_cast<std::uint64_t>(delivered)}, totalCount,
+                    status == OfflineRenderStatus::cancelled ? "Offline render cancelled" :
+                    status == OfflineRenderStatus::consumerFailed ? "Offline render consumer rejected an audio block" :
+                    "Invalid samples or duration during offline conversion"};
+        };
+        while (completed < engineFrames) {
+            if (cancelled(callbacks)) return failure(OfflineRenderStatus::cancelled);
+            const auto remaining = priming != 0 ? priming : engineFrames - completed;
+            const auto count = static_cast<std::size_t>(
+                std::min<std::uint64_t>(request.processingBlockSize, remaining));
             std::array<float*, 2> output{};
             std::array<const float*, 2> rendered{};
             for (std::size_t channel = 0; channel < request.outputChannelCount;
@@ -158,17 +181,39 @@ OfflineRenderStreamResult renderOfflineBlocks(
             }
             if (hasRenderableTimeline) {
                 engine.processBlock({output.data(), request.outputChannelCount, count},
-                                    request.sampleRate);
+                                    engineRate);
+                // Reject the whole block before any converter, export writer or
+                // in-memory consumer can see the engine's silent fallback.
+                if (midi::renderFailed(preparation.prepared->plan)) {
+                    const auto delivered = converter ? converter->delivered() : completed;
+                    return {OfflineRenderStatus::renderFailed,
+                            {static_cast<std::uint64_t>(delivered)}, totalCount,
+                            "MIDI instrument failed during offline render"};
+                }
+                if (engine.offlineInsertFailed()) {
+                    const auto delivered = converter ? converter->delivered() : completed;
+                    return {OfflineRenderStatus::renderFailed,
+                            {static_cast<std::uint64_t>(delivered)}, totalCount,
+                            "Insert processing failed during offline render"};
+                }
             }
-            if (!consumer.consume(consumer.context,
-                                  {rendered.data(), request.outputChannelCount,
-                                   count})) {
-                return {OfflineRenderStatus::consumerFailed,
-                        {static_cast<std::uint64_t>(completed)}, totalCount,
-                        "Offline render consumer rejected an audio block"};
+            if (priming != 0) {
+                priming -= count;
+                continue;
+            }
+            const ConstAudioBlockView block{rendered.data(),request.outputChannelCount,count};
+            if (converter) {
+                const auto status = converter->push(block);
+                if (status != OfflineRenderStatus::success) return failure(status);
+            } else if (!consumer.consume(consumer.context, block)) {
+                return failure(OfflineRenderStatus::consumerFailed);
             }
             completed += count;
-            reportProgress(callbacks, completed, totalFrames);
+            if (!converter) reportProgress(callbacks, completed, totalFrames);
+        }
+        if (converter) {
+            const auto status = converter->finish();
+            if (status != OfflineRenderStatus::success) return failure(status);
         }
         return {OfflineRenderStatus::success, totalCount, totalCount, {}};
     } catch (const std::bad_alloc&) {

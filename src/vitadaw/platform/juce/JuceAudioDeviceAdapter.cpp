@@ -1,8 +1,10 @@
 #include "vitadaw/platform/juce/JuceAudioDeviceAdapter.h"
+#include "vitadaw/midi/MidiExport.h"
 #include "vitadaw/audio/AudioPreparationPolicy.h"
 #include "vitadaw/audio/RecordingRecovery.h"
 #include "vitadaw/platform/files/ProjectFileIO.h"
 #include "vitadaw/platform/files/PcmExportEncoding.h"
+#include "vitadaw/platform/files/RecordingReadback.h"
 #include <atomic>
 #include "vitadaw/platform/juce/RecordingInputSetupPolicy.h"
 #include "vitadaw/platform/juce/AudioRouteIdentity.h"
@@ -50,6 +52,14 @@ namespace {
 // capture, draining or any recording decision, so a different UI timer rate
 // would change only the interpretation of a diagnostic counter.
 constexpr double expectedRecordingServiceRateHz = 30.0;
+// Fail safely before exhausting the last bit of space for headers and markers.
+// A concurrent consumer of the same volume can still cause an earlier ENOSPC.
+constexpr std::uintmax_t minimumRecordingFreeBytes = 16U * 1024U * 1024U;
+bool recordingSpaceAvailable(const std::filesystem::path& directory) {
+    std::error_code ec;
+    const auto space = std::filesystem::space(directory, ec);
+    return ec || space.available >= minimumRecordingFreeBytes;
+}
 
 // Callback-absence threshold for a capturing take (finding M-1, 0.8.3-C2-2).
 // The watchdog compares the producer's accepted-frame count between two
@@ -324,6 +334,7 @@ JuceAudioDeviceAdapter::persistInitialRecoveryMetadata(
 }
 
 bool JuceAudioDeviceAdapter::finalizeRecordingFile(std::string& error) noexcept {
+    finishRecordingWriter();
     if (!recordingWriter_ || !recordingFile_) {
         error = "Recording writer is unavailable for finalization";
         return false;
@@ -350,6 +361,8 @@ bool JuceAudioDeviceAdapter::finalizeRecordingFile(std::string& error) noexcept 
 }
 
 struct JuceAudioDeviceAdapter::PreparedAudio {
+    // When non-empty these planes own the memory viewed by samples.
+    std::array<std::shared_ptr<float[]>, 2> planes;
     juce::AudioBuffer<float> samples;
     timeline::SampleRate sourceSampleRate;
 };
@@ -434,6 +447,8 @@ bool JuceAudioDeviceAdapter::initialise() {
 
 bool JuceAudioDeviceAdapter::reinitialise() { return initialise(); }
 void JuceAudioDeviceAdapter::shutdown() noexcept {
+    listening_.invalidate();
+    midiPreview_.invalidate();
     if (loopbackProbe_.active()) {
         loopbackProbe_.cancel();
         serviceLoopbackLatencyTest();
@@ -542,6 +557,7 @@ audio::AudioDeviceConfigurationChangeResult JuceAudioDeviceAdapter::reconnect(bo
 }
 
 void JuceAudioDeviceAdapter::pollDeviceLifecycle() {
+    reclaimAcknowledgedProjects();
     const auto event = pendingLifecycleEvent_.exchange(PendingLifecycleEvent::none,
                                                         std::memory_order_acq_rel);
     if (event != PendingLifecycleEvent::none) observeRemoval();
@@ -684,6 +700,34 @@ audio::AudioFilePreparationResult JuceAudioDeviceAdapter::prepareVerifiedWav(
     const std::filesystem::path& filePath, const media::MediaFingerprint& expected, std::size_t candidateBytes) {
     return decodeWav(filePath, candidateBytes, &expected);
 }
+std::optional<audio::AudioFilePreparationResult> JuceAudioDeviceAdapter::readStudioTake(
+    const std::filesystem::path& path, std::size_t remainingBytes,
+    const media::MediaFingerprint* expected, std::shared_ptr<float[]> adoptMono,
+    std::size_t adoptFrames) {
+    auto pcm = files::readFloatTake(path, remainingBytes, expected, std::move(adoptMono), adoptFrames);
+    if (!pcm) return {};
+    if (!pcm->result.success())
+        return audio::AudioFilePreparationResult{nullptr,
+            pcm->result.code == persistence::PersistenceCode::capacityExceeded ?
+                "WAV exceeds the available 1 GiB playback budget" : "WAV verification failed",
+            std::move(pcm->result)};
+    auto prepared = std::make_shared<PreparedAudio>();
+    prepared->planes = std::move(pcm->planes);
+    prepared->sourceSampleRate = timeline::SampleRate{static_cast<double>(pcm->rate)};
+    std::array<float*, 2> data{prepared->planes[0].get(), prepared->planes[1].get()};
+    prepared->samples.setDataToReferTo(data.data(), static_cast<int>(pcm->channels),
+                                       static_cast<int>(pcm->frames));
+    auto peaks = waveform::prepareWaveform({{data[0], data[1]}, pcm->channels,
+                                            {pcm->frames}, prepared->sourceSampleRate});
+    const audio::AudioFileMetadata metadata{prepared->sourceSampleRate, pcm->channels,
+        {pcm->frames}, {static_cast<double>(pcm->frames) / pcm->rate}};
+    auto result = std::make_unique<PreparedJuceAudioFile>(metadata, std::move(prepared));
+    result->media = {std::filesystem::absolute(path).lexically_normal(), {}, std::move(pcm->fingerprint)};
+    result->waveform = std::move(peaks.prepared);
+    result->waveformDiagnostic = std::move(peaks.diagnostic);
+    return audio::AudioFilePreparationResult{std::move(result), {}};
+}
+
 audio::AudioFilePreparationResult JuceAudioDeviceAdapter::decodeWav(
     const std::filesystem::path& filePath, std::size_t candidateBytes, const media::MediaFingerprint* expected) {
     using namespace persistence;
@@ -698,6 +742,9 @@ audio::AudioFilePreparationResult JuceAudioDeviceAdapter::decodeWav(
         if (activeBytes > preparationMemoryBudgetBytes || candidateBytes > preparationMemoryBudgetBytes - activeBytes)
             return {nullptr, {}, {PersistenceCode::capacityExceeded, PersistencePhase::prepare}};
         const auto retainedBytes = activeBytes + candidateBytes;
+        // Avoid retaining a second encoded copy for long Studio recordings.
+        if (auto take = readStudioTake(filePath, preparationMemoryBudgetBytes - retainedBytes, expected))
+            return std::move(*take);
         auto encoded = files::nativeProjectFileIO().read(filePath, preparationMemoryBudgetBytes - retainedBytes);
         if (!encoded.result.success()) return {nullptr, {}, std::move(encoded.result)};
         const auto fingerprint = files::fingerprint(encoded.bytes);
@@ -725,7 +772,7 @@ audio::AudioFilePreparationResult JuceAudioDeviceAdapter::decodeWav(
             if (validation.error ==
                 audio::PreparationValidationError::memoryBudgetExceeded) {
                 return {nullptr,
-                        "WAV exceeds the 512 MiB preparation memory budget", {},
+                        "WAV exceeds the 1 GiB preparation memory budget", {},
                         audio::AudioFilePreparationFailure::capacityExceeded};
             }
             if (validation.error ==
@@ -955,6 +1002,25 @@ bool JuceAudioDeviceAdapter::captureOfflineRenderSnapshot(
     try {
         if (preparedProject_ != nullptr) {
             snapshot.specification = preparedProject_->specification;
+            if (!::vitadaw::midi::captureForExport(snapshot.specification, errorMessage)) return false;
+            // Freeze each editor's native chunk and normalized values into the
+            // control-side copy. The export job must not read live SDK state.
+            const auto freeze = [&errorMessage](processors::InsertChain& chain) {
+                for (auto& processor : chain.processors) {
+                    if (processor.type.identifier == processors::externalEffectType &&
+                        !processors::captureExternalEffectState(processor)) {
+                        errorMessage = "Could not capture external insert #" +
+                            std::to_string(processor.id.value) + " for export";
+                        return false;
+                    }
+                }
+                return true;
+            };
+            for (auto& track : snapshot.specification.tracks)
+                if (!freeze(track.inserts)) return false;
+            for (auto& bus : snapshot.specification.buses)
+                if (!freeze(bus.inserts)) return false;
+            if (!freeze(snapshot.specification.masterInserts)) return false;
             snapshot.resources = preparedProject_->resources;
         } else {
             snapshot.specification.projectSampleRate = projectSampleRate_;
@@ -1416,6 +1482,7 @@ bool JuceAudioDeviceAdapter::commitPreparedProjectAndTemporalContext(
     masterMix_ = preparedProject_->specification.masterMix;
     configureRealtimeEngine();
     realtimeEngine_.resetTemporalSessionState();
+    listening_.invalidate();
     modelCommit.execute();
     if (callbackWasRegistered) {
         try { attachAudioCallback(); }
@@ -1512,6 +1579,7 @@ bool JuceAudioDeviceAdapter::restoreMonitoringPreflight(
 
 audio::InputMonitoringPreparationResult
 JuceAudioDeviceAdapter::prepareInputMonitoring() {
+    listening_.invalidate();
     if (!explicitInputDeviceName_.empty()) {
         auto* type = deviceManager_.getCurrentDeviceTypeObject();
         const auto selected = deviceManager_.getAudioDeviceSetup().inputDeviceName.toStdString();
@@ -1648,6 +1716,7 @@ audio::LoopbackLatencyReadModel JuceAudioDeviceAdapter::loopbackLatencyReadModel
 
 audio::LoopbackLatencyControlResult
 JuceAudioDeviceAdapter::startLoopbackLatencyTest(audio::LoopbackLatencyRequest request) {
+    listening_.invalidate();
     if (loopbackProbe_.active() || loopbackLatencyReadModel_.busy())
         return {false, "A physical loopback latency test is already running"};
     auto* device = deviceManager_.getCurrentAudioDevice();
@@ -2030,6 +2099,7 @@ audio::AudioDeviceCapabilities JuceAudioDeviceAdapter::audioDeviceCapabilities(
 
 audio::AudioDeviceConfigurationChangeResult JuceAudioDeviceAdapter::applyAudioDeviceConfiguration(
     const audio::AudioDeviceConfiguration& request) {
+    listening_.invalidate();
     if (request.retryDisconnectedRoute) return reconnect(true);
     const auto before = audioDeviceConfiguration();
     if (!before.canApply) return {false, before.diagnostic};
@@ -2070,6 +2140,7 @@ void JuceAudioDeviceAdapter::invalidateLoopbackCalibration() {
 
 audio::AudioDeviceBufferChangeResult
 JuceAudioDeviceAdapter::setAudioBufferSize(std::size_t desiredFrames) {
+    listening_.invalidate();
     const auto fail = [this](std::string message) {
         deviceLatencyReadModel_.lastBufferChangeError = message;
         return audio::AudioDeviceBufferChangeResult{false, std::move(message)};
@@ -2246,6 +2317,8 @@ mixer::MeterSnapshot JuceAudioDeviceAdapter::meterSnapshot() const noexcept {
 
 audio::RecordingPreflightResult JuceAudioDeviceAdapter::prepareRecording(
     const audio::RecordingPreflightRequest& request) {
+    if (listening_.reserved())
+        return {{}, "Remove monitor FX before recording"};
     if (!request.track.isValid() || request.projectFile.empty() ||
         !request.projectFile.is_absolute()) {
         return {{}, "Save the project to an absolute path before recording"};
@@ -2393,6 +2466,8 @@ audio::RecordingPreflightResult JuceAudioDeviceAdapter::prepareRecording(
             throw std::filesystem::filesystem_error(
                 "create recording directory", audioDirectory, filesystemError);
 
+        if (!recordingSpaceAvailable(audioDirectory))
+            throw std::runtime_error("Less than 16 MiB free on the recording volume");
         const auto session = nextRecordingSession_;
         if (session == 0) throw std::runtime_error("Recording session counter exhausted");
         std::ostringstream name;
@@ -2469,14 +2544,23 @@ audio::RecordingPreflightResult JuceAudioDeviceAdapter::prepareRecording(
                 "create exclusive recording temporary", temporary, filesystemError);
         }
         recordingDrainBuffer_.setSize(channels, 8192, false, true, false);
-        recordingWriterFailed_ = false;
-        recordingWriterError_.clear();
+        recordingWriterError_ = nullptr;
+        recordingWrittenFrames_ = 0;
+        recordingWorkerFinish_ = false;
         const audio::RecordingRequest prepared{
             nextRecordingSession_++, request.track, request.layout, placement};
+        if (recordingFile_->error() != nullptr)
+            throw std::runtime_error(recordingFile_->error());
+        const auto checkpointFrames = static_cast<std::uint64_t>(
+            std::ceil(deviceSampleRate_.hertz() * 5.0));
+        recordingWorker_ = std::thread(&JuceAudioDeviceAdapter::runRecordingWriter, this,
+                                       prepared.session, checkpointFrames);
         if (callbackWasRegistered) attachAudioCallback(true);
         refreshState();
         return {prepared, {}, recordingRecoveryWarning_};
     } catch (const std::exception& error) {
+        if (callbackRegistered_) detachAudioCallback(true);
+        finishRecordingWriter();
         recordingWriter_.reset();
         recordingFile_.reset();
         realtimeEngine_.resetRecordingCapture();
@@ -2500,7 +2584,7 @@ audio::AudioControlRequestResult JuceAudioDeviceAdapter::tryRequestRecord(
     if (!recordingWriter_ || request.session == 0) return {};
 #if defined(VITADAW_RECORDING_SERVICE_DIAGNOSTICS)
     // Taken before the request can reach the callback, so the first measured
-    // gap covers the whole time the ring is unattended once capture starts.
+    // gap measures timer latency, separately from the autonomous worker.
     const auto requested = RecordingServiceDiagnostics::Clock::now();
     const auto result = realtimeEngine_.tryRequestRecord(request);
     if (result.accepted) beginRecordingServiceDiagnostics(requested, request);
@@ -2516,34 +2600,63 @@ bool JuceAudioDeviceAdapter::tryCancelRecording() noexcept {
 
 void JuceAudioDeviceAdapter::serviceRecording() noexcept {
     if (!recordingWriter_) return;
-    const auto snapshot = realtimeEngine_.recordingSnapshot();
 #if defined(VITADAW_RECORDING_SERVICE_DIAGNOSTICS)
-    observeRecordingService(snapshot);
+    observeRecordingService(realtimeEngine_.recordingSnapshot());
 #endif
     superviseRecordingCallbacks();
-    const auto channels = static_cast<int>(media::channelCount(snapshot.layout));
-    if (channels < 1 || channels > recordingDrainBuffer_.getNumChannels()) return;
+    // Ring service is independent of this timer. Only join a terminal take.
+    if (realtimeEngine_.recordingSnapshot().terminal()) finishRecordingWriter();
+}
+
+void JuceAudioDeviceAdapter::finishRecordingWriter() noexcept {
+    if (!recordingWorker_.joinable()) return;
+    recordingWorkerFinish_.store(true, std::memory_order_release);
+    recordingWorker_.join();
+    stallRecordingWorkerForTest_ = false;
+}
+
+void JuceAudioDeviceAdapter::runRecordingWriter(audio::RecordingSessionId session,
+                                                 std::uint64_t checkpointFrames) noexcept {
+    const auto fail = [&](const char* reason) {
+        recordingWriterError_.store(reason, std::memory_order_release);
+        static_cast<void>(realtimeEngine_.failRecording(session, audio::RecordingFailure::writerFailed));
+    };
+    const auto channels = static_cast<std::size_t>(recordingDrainBuffer_.getNumChannels());
+    const auto capacity = static_cast<std::size_t>(recordingDrainBuffer_.getNumSamples());
     std::array<float*, 2> output{};
-    for (int channel = 0; channel < channels; ++channel)
-        output[static_cast<std::size_t>(channel)] =
-            recordingDrainBuffer_.getWritePointer(channel);
-    while (true) {
-        const auto drained = realtimeEngine_.drainRecording(
-            {output.data(), static_cast<std::size_t>(channels),
-             static_cast<std::size_t>(recordingDrainBuffer_.getNumSamples())});
-        if (drained == 0) break;
-        if (!recordingWriter_->writeFromAudioSampleBuffer(
-                recordingDrainBuffer_, 0, static_cast<int>(drained))) {
-            recordingWriterFailed_ = true;
-            recordingWriterError_ = "The captured samples could not be written to WAV";
-            static_cast<void>(realtimeEngine_.failRecording(
-                snapshot.session, audio::RecordingFailure::writerFailed));
-            break;
+    for (std::size_t channel = 0; channel < channels; ++channel)
+        output[channel] = recordingDrainBuffer_.getWritePointer(static_cast<int>(channel));
+    auto nextCheckpoint = checkpointFrames;
+    try {
+        for (;;) {
+            // Load finish *before* draining. An acquire of the final stop
+            // observes the callback's last published PCM via the control thread.
+            const auto finishing = recordingWorkerFinish_.load(std::memory_order_acquire);
+            const auto drained = stallRecordingWorkerForTest_ && !finishing ? 0 :
+                realtimeEngine_.drainRecording({output.data(), channels, capacity});
+            if (drained == 0) {
+                if (finishing) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            if (!recordingWriter_->writeFromAudioSampleBuffer(
+                    recordingDrainBuffer_, 0, static_cast<int>(drained)) || recordingFile_->error())
+                return fail("The captured samples could not be written to WAV");
+            recordingWrittenFrames_ += drained;
+
+            // JUCE's WAV flush rewrites the provisional header and resumes
+            // writing at the original file offset. The owned fd is synced here.
+            if (!finishing && recordingWrittenFrames_ >= nextCheckpoint) {
+                if (!recordingWriter_->flush() || recordingFile_->error() || !recordingFile_->sync())
+                    return fail("Recording checkpoint failed");
+                if (!recordingSpaceAvailable(recordingRecoveryDirectory_))
+                    return fail("Less than 16 MiB free on the recording volume");
+                nextCheckpoint = recordingWrittenFrames_ + checkpointFrames;
+            }
         }
+    } catch (...) {
+        fail("Unexpected failure writing recorded audio");
     }
-    if (recordingWriterFailed_ && snapshot.phase == audio::RecordingPhase::capturing)
-        static_cast<void>(realtimeEngine_.failRecording(
-            snapshot.session, audio::RecordingFailure::writerFailed));
 }
 
 void JuceAudioDeviceAdapter::superviseRecordingCallbacks() noexcept {
@@ -2579,8 +2692,7 @@ void JuceAudioDeviceAdapter::superviseRecordingCallbacks() noexcept {
 
 audio::RecordingSnapshot JuceAudioDeviceAdapter::recordingSnapshot() const noexcept {
     auto result = realtimeEngine_.recordingSnapshot();
-    if (recordingWriterFailed_ && result.phase != audio::RecordingPhase::capturing &&
-        result.phase != audio::RecordingPhase::prepared) {
+    if (recordingWriterError_.load() && result.phase == audio::RecordingPhase::complete) {
         result.phase = audio::RecordingPhase::failed;
         result.failure = audio::RecordingFailure::writerFailed;
     }
@@ -2594,11 +2706,12 @@ audio::RecordingFinalizationResult JuceAudioDeviceAdapter::finalizeRecording() {
     result.capture = capture;
     result.publishedFile = recordingPublishedPath_;
     result.warningMessage = recordingRecoveryWarning_;
+    if (capture.terminal()) finishRecordingWriter();
+    const auto* writerError = recordingWriterError_.load();
     if (capture.phase != audio::RecordingPhase::complete ||
-        capture.acceptedDeviceFrames.value == 0 || recordingWriterFailed_) {
-        result.errorMessage = recordingWriterError_.empty()
-                                  ? "Capture did not complete successfully"
-                                  : recordingWriterError_;
+        capture.acceptedDeviceFrames.value == 0 || writerError ||
+        capture.acceptedDeviceFrames.value != recordingWrittenFrames_) {
+        result.errorMessage = writerError ? writerError : "Capture did not complete successfully";
         return result;
     }
     std::string finalizationError;
@@ -2658,6 +2771,7 @@ audio::RecordingFinalizationResult JuceAudioDeviceAdapter::finalizeRecording() {
         result.errorMessage = prepared.errorMessage.empty()
                                   ? "The recorded WAV could not be decoded"
                                   : std::move(prepared.errorMessage);
+        result.errorMessage += ". WAV retained at " + recordingPublishedPath_.string();
         return result;
     }
     // Decoding is pathname-based. Reject a destination which changed while it
@@ -2718,14 +2832,18 @@ audio::PairedRecordingFiles JuceAudioDeviceAdapter::splitStereoTake(
     }
 
     const auto channelBytes = frames * sizeof(float);
-    // At peak we retain stereo + the first mono while the second mono
-    // exists as encoded bytes and decoded floats. Fail before publishing a
-    // sibling if both cannot fit the decoded audio budget.
+    // Studio takes retain one float plane per channel. When the source was
+    // decoded by JUCE instead, retain the conservative five-plane budget.
+    const bool adopt = take->audio->planes[0] && take->audio->planes[1];
     const auto active = preparedBytes();
     if (active > preparationMemoryBudgetBytes ||
-        channelBytes > (preparationMemoryBudgetBytes - active) / 5 ||
-        format.headerBytes() > preparationMemoryBudgetBytes - active - 5 * channelBytes)
-        return fail("Dual mono recording exceeds the 512 MiB audio preparation budget");
+        channelBytes > (preparationMemoryBudgetBytes - active) / (adopt ? 2 : 5) ||
+        (!adopt && format.headerBytes() > preparationMemoryBudgetBytes - active - 5 * channelBytes))
+        return fail("Dual mono recording exceeds the 1 GiB audio preparation budget");
+    std::error_code spaceError;
+    const auto free = std::filesystem::space(directory, spaceError);
+    if (!spaceError && free.available < 2 * channelBytes + minimumRecordingFreeBytes)
+        return fail("Insufficient free space to create separate mono tracks");
     const char* storageError{};
     for (std::size_t i = 0; i < paths.size(); ++i) {
         const auto temporary = directory / ("." + paths[i].filename().string() + "." +
@@ -2747,8 +2865,13 @@ audio::PairedRecordingFiles JuceAudioDeviceAdapter::splitStereoTake(
             !files::publishRecordingNoReplace(temporary, paths[i], &recordingIoFaults_, storageError) ||
             !pathHasIdentity(paths[i], identities[i]))
             return fail("Cannot publish mono recording safely");
-        // Account for retained stereo PCM and any mono channel already decoded.
-        auto decoded = prepareWavForProject(paths[i], (2 + i) * channelBytes);
+        // Verify every published channel before exposing the shared PCM. No
+        // encoded or decoded full-channel replica is needed for Studio takes.
+        auto verified = adopt
+            ? readStudioTake(paths[i], channelBytes, nullptr, take->audio->planes[i], frames)
+            : std::optional<audio::AudioFilePreparationResult>{prepareWavForProject(paths[i], (2 + i) * channelBytes)};
+        if (!verified) return fail("Unexpected format during mono readback");
+        auto& decoded = *verified;
         const auto* mono = dynamic_cast<const PreparedJuceAudioFile*>(decoded.prepared.get());
         if (!mono || !mono->audio || mono->audio->samples.getNumChannels() != 1 ||
             mono->audio->samples.getNumSamples() != samples.getNumSamples() ||
@@ -2780,6 +2903,11 @@ audio::RecordingCleanupResult JuceAudioDeviceAdapter::discardRecordingWithDiagno
         if (!finalizeRecordingFile(closeError) && result.primaryError.empty())
             result.primaryError = std::move(closeError);
     }
+    if (capture.failure == audio::RecordingFailure::writerFailed)
+        if (const auto* cause = recordingWriterError_.load()) {
+            if (!result.primaryError.empty()) result.primaryError += ": ";
+            result.primaryError += cause;
+        }
     // Never delete recording media by pathname: a prior identity observation is
     // not an atomic authorization for unlink on supported POSIX filesystems.
     // Retention is reported as an orphan instead of risking external deletion.
@@ -2798,8 +2926,7 @@ audio::RecordingCleanupResult JuceAudioDeviceAdapter::discardRecordingWithDiagno
     recordingPublishedPath_.clear();
     recordingTemporaryIdentity_.reset();
     recordingPublishedIdentity_.reset();
-    recordingWriterFailed_ = false;
-    recordingWriterError_.clear();
+    recordingWriterError_ = nullptr;
     recordingFile_.reset();
     recordingRecoverySessionId_.clear();
     recordingRecoveryDirectory_.clear();
@@ -2822,7 +2949,7 @@ audio::RecordingCleanupResult JuceAudioDeviceAdapter::shutdownRecording() noexce
     serviceRecording(); // drain only frames the RT producer already published
     std::string finalizationError;
     const bool finishSucceeded = !recordingWriter_ || finalizeRecordingFile(finalizationError);
-    const bool closed = finishSucceeded && !recordingWriterFailed_;
+    const bool closed = finishSucceeded && !recordingWriterError_.load();
     if (recordingRecoveryMetadataAvailable_ && !recordingRecoverySessionId_.empty() &&
         !recordingRecoveryDirectory_.empty()) {
         audio::RecordingRecoveryMarker marker;
@@ -2854,6 +2981,7 @@ bool JuceAudioDeviceAdapter::discardRecording(bool removePublished) noexcept {
 }
 
 void JuceAudioDeviceAdapter::confirmRecordingCommit() noexcept {
+    finishRecordingWriter();
     recordingWriter_.reset();
     recordingFile_.reset();
     // See discardRecording: the successfully published final remains valid and
@@ -2862,8 +2990,7 @@ void JuceAudioDeviceAdapter::confirmRecordingCommit() noexcept {
     recordingPublishedPath_.clear();
     recordingTemporaryIdentity_.reset();
     recordingPublishedIdentity_.reset();
-    recordingWriterFailed_ = false;
-    recordingWriterError_.clear();
+    recordingWriterError_ = nullptr;
     recordingRecoverySessionId_.clear();
     recordingRecoveryDirectory_.clear();
     recordingRecoveryMetadataAvailable_ = false;
@@ -2926,15 +3053,14 @@ void JuceAudioDeviceAdapter::observeRecordingService(
         const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now() - recordingServiceDiagnostics_.anchor());
         if (const auto stall = recordingServiceStalls_.take(elapsed); stall != 0) {
-            // Development-only stall of the service thread itself - exactly
-            // what a slow main-thread operation does to the writer. The audio
-            // callback never calls serviceRecording(), so it cannot reach this.
+            // Development-only stall of the UI timer. The worker keeps
+            // draining the ring. The callback never calls serviceRecording().
             std::this_thread::sleep_for(std::chrono::milliseconds(stall));
             recordingServiceDiagnostics_.recordInjectedStall();
         }
     }
-    // Timestamped after any stall and before draining: the gap is the time
-    // between two drains, which is what the ring has to absorb.
+    // This gap now quantifies UI supervision latency only. Writer backlog
+    // and capture drops are independent ring telemetry counters.
     recordingServiceDiagnostics_.recordService(Clock::now(), snapshot.phase,
                                                snapshot.failure);
 }
@@ -2977,9 +3103,13 @@ void JuceAudioDeviceAdapter::audioDeviceIOCallbackWithContext(
     const auto hostTime = context.hostTimeNs != nullptr
         ? std::optional<std::uint64_t>{*context.hostTimeNs} : std::nullopt;
     realtimeEngine_.processBlock(inputBlock, outputBlock, deviceSampleRate_, hostTime);
+    // Audition is output-only, after capture and project rendering.
+    midiPreview_.render(outputBlock,deviceSampleRate_.hertz());
+    listening_.listen(output, outputChannels, frames, deviceSampleRate_.hertz());
 }
 
 void JuceAudioDeviceAdapter::audioDeviceAboutToStart(juce::AudioIODevice* device) noexcept {
+    midiPreview_.invalidate();
     deviceSampleRate_ = timeline::SampleRate{
         device != nullptr ? device->getCurrentSampleRate() : 0.0};
     if (deviceSampleRate_.isValid()) {
@@ -2997,18 +3127,22 @@ void JuceAudioDeviceAdapter::audioDeviceAboutToStart(juce::AudioIODevice* device
 }
 
 void JuceAudioDeviceAdapter::audioDeviceStopped() noexcept {
+    midiPreview_.invalidate();
     if (preserveTransportDuringRegistration_.load(std::memory_order_acquire))
         realtimeEngine_.deviceInitialisingPreservingTransport();
     // An uncontrolled stop is consumed by pollDeviceLifecycle() on the
     // serialised control side.  This callback must not mutate demand or RT
     // state because JUCE does not give it a general control-thread contract.
     if (!suppressLifecycleNotification_.load(std::memory_order_acquire)) {
+        listening_.invalidate();
         pendingLifecycleEvent_.store(PendingLifecycleEvent::stopped,
                                      std::memory_order_release);
     }
 }
 
 void JuceAudioDeviceAdapter::audioDeviceError(const juce::String&) {
+    listening_.invalidate();
+    midiPreview_.invalidate();
     // This callback can run on an unspecified JUCE thread. Publish only a
     // bounded event; all optional/demand cleanup happens in polling.
     pendingLifecycleEvent_.store(PendingLifecycleEvent::error,
@@ -3045,6 +3179,7 @@ void JuceAudioDeviceAdapter::closeDevice(bool publishClosedState) noexcept {
     realtimeEngine_.deviceUnavailable();
     if (publishClosedState) {
         realtimeEngine_.releasePreparedReferences();
+        reclaimAcknowledgedProjects();
         preparedProject_.reset();
         preparedTemporalContext_.reset();
         projectSampleRate_ = {};
@@ -3405,6 +3540,12 @@ bool JuceAudioDeviceAdapter::reprepareForCurrentDevice(
     return true;
 }
 
+void JuceAudioDeviceAdapter::reclaimAcknowledgedProjects() noexcept {
+    const auto acknowledged = realtimeEngine_.acknowledgedLivePlan();
+    for (auto& owner : retiredProjects_)
+        if (owner.project && owner.ticket <= acknowledged) owner.project.reset();
+}
+
 bool JuceAudioDeviceAdapter::commitPreparedProject(
     std::unique_ptr<PreparedProject>& candidate,
     audio::AudioFileCommitAction modelCommit,
@@ -3419,6 +3560,33 @@ bool JuceAudioDeviceAdapter::commitPreparedProject(
          preparedTemporalContext_->deviceSampleRate != plan.stereoProcessingFormat.sampleRate ||
          !audio::processingPlanSupportsClock(plan, preparedTemporalContext_->exactClock)))
         return false;
+    // A controlled shutdown can retain a running clock with no consumer.
+    // In that narrow case a queued graph would have no one to acknowledge
+    // it. Keep the clock and its exact pending wrap via the checkpoint path.
+    const bool quiescent = !callbackRegistered_ &&
+        realtimeEngine_.deviceState() == audio::DeviceProcessingState::initializing;
+    if (preserveTransport && !quiescent && (realtimeEngine_.transportSnapshot().playing ||
+                                            realtimeEngine_.projectedTransportSnapshot().playing)) {
+        // A running consumer can also be the portable/manual callback. Never
+        // detach, query a mutable clock checkpoint or reset command generation.
+        reclaimAcknowledgedProjects();
+        const auto free = std::find_if(retiredProjects_.begin(), retiredProjects_.end(),
+            [](const auto& owner) { return !owner.project; });
+        if (free == retiredProjects_.end()) return false;
+        const auto ticket = realtimeEngine_.tryPublishLivePlan(
+            *candidate->processing, preparedProject_ ? &preparedProject_->specification : nullptr,
+            candidate->specification);
+        if (!ticket) return false;
+
+        // Publication cannot fail from here. The candidate already owns all
+        // storage. Only the producer moves owners and commits the document.
+        free->ticket = ticket;
+        free->project = std::move(preparedProject_);
+        preparedProject_ = std::move(candidate);
+        masterMix_ = preparedProject_->specification.masterMix;
+        modelCommit.execute();
+        return true;
+    }
     const auto callbackWasRegistered = callbackRegistered_;
     detachAudioCallback(true);
     const auto checkpoint = realtimeEngine_.temporalCheckpoint();

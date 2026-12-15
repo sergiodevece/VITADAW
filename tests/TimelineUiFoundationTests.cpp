@@ -38,6 +38,27 @@ project::ProjectState oneClipProject() {
     return project;
 }
 
+void liveEditingPolicyTests() {
+    using State = transport::PlaybackState;
+    using Phase = audio::RecordingPhase;
+    for (const auto phase : {Phase::idle, Phase::failed, Phase::complete}) {
+        check(canEditTimeline(State::stopped, phase, false) &&
+              canEditTimeline(State::playing, phase, true) &&
+              canEditTimeline(State::paused, phase, true),
+              "live edits require a compatible engine during playback");
+        check(!canEditTimeline(State::playing, phase, false) &&
+              !canEditTimeline(State::paused, phase, false) &&
+              canEditTimeline(State::paused, phase, false, TimelineEdit::region),
+              "legacy engines preserve their stopped and paused edit policies");
+    }
+    for (const auto phase : {Phase::prepared, Phase::capturing, Phase::finalizing})
+        for (const auto state : {State::stopped, State::playing, State::paused})
+            for (const auto live : {false,true})
+                check(!canEditTimeline(state, phase, live) &&
+                      !canEditTimeline(state, phase, live, TimelineEdit::region),
+                      "take ownership blocks all arrangement edits including release and undo");
+}
+
 void coordinateTests() {
     CoordinateTransform view{timeline::SampleRate{48000.0}, 100.0, 1.0};
     check(std::abs(view.projectFrameToX({48000}) - 0.0) < 1.0e-12 &&
@@ -631,6 +652,7 @@ void largeSessionTest() {
 } // namespace
 
 int main() {
+    liveEditingPolicyTests();
     coordinateTests();
     doubleStopViewTests();
     snapshotAndSelectionTests();

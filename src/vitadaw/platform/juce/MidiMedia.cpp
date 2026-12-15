@@ -70,18 +70,30 @@ std::string publish(const std::filesystem::path& path, const juce::MemoryBlock& 
 }
 
 std::string encode(const Notes& notes, const musical::MusicalTimeMap& map,
-                   juce::MemoryBlock& bytes) {
+                   juce::MemoryBlock& bytes, const Controls& controls = {}) {
     if (notes.empty()) return "No notes to export";
     if (auto error = validate(notes); !error.empty()) return error;
     if (map.validate() != musical::Error::none) return "Invalid project tempo map";
     juce::MidiMessageSequence track;
     const auto events = orderedEvents(notes);
+    Tick last = events.back().tick;
+    if (controls.size() > ::vitadaw::midi::maxControls) return "Too many MIDI controls";
+    for (const auto& c : controls) {
+        if (!c.valid()) return "Invalid MIDI controller";
+        last = std::max(last, c.tick);
+    }
     for (const auto& event : map.tempo.events) {
-        if (event.tick.value > events.back().tick) break;
+        if (event.tick.value > last) break;
         const auto us = std::llround(60000000.0 / event.bpm.value);
         if (us <= 0 || us > 0xffffff) return "Tempo cannot be represented in SMF";
         track.addEvent(juce::MidiMessage::tempoMetaEvent(static_cast<int>(us)),
                        static_cast<double>(event.tick.value));
+    }
+    for (const auto& c : controls) {
+        auto m = c.number == ::vitadaw::midi::pitchBend
+            ? juce::MidiMessage::pitchWheel(c.channel, c.value)
+            : juce::MidiMessage::controllerEvent(c.channel, c.number, c.value);
+        track.addEvent(m, static_cast<double>(c.tick));
     }
     for (const auto& e : events) {
         auto m = e.velocity ? juce::MidiMessage::noteOn(e.channel, e.key, juce::uint8(e.velocity))
@@ -188,7 +200,8 @@ std::string capture(std::span<const Arrival> input, double stopSeconds,
     return {};
 }
 
-std::string load(const std::filesystem::path& path, Notes& notes) {
+std::string load(const std::filesystem::path& path, Notes& notes, Controls* controls) {
+    Controls parsed;
     const bool wave = juce::String(path.extension().string()).equalsIgnoreCase(".wav");
     const auto input = files::nativeProjectFileIO().read(path,
         wave ? maxFrames * 4 + maxSmfBytes + 4096 : maxSmfBytes);
@@ -211,9 +224,19 @@ std::string load(const std::filesystem::path& path, Notes& notes) {
             return "Truncated MIDI track";
         for (auto* holder : *track) {
             const auto& m = holder->message;
-            if (!m.isNoteOn() && !m.isNoteOff()) continue;
-            if (m.getRawDataSize() != 3) return "Incomplete note";
+            const bool control = controls && (m.isController() || m.isPitchWheel());
+            if (!control && !m.isNoteOn() && !m.isNoteOff()) continue;
+            if (m.getRawDataSize() != 3) return "Incomplete MIDI event";
             const auto time = m.getTimeStamp() * quarter / file.getTimeFormat();
+            if (control) {
+                if (!(time >= 0 && time <= lastTick) || parsed.size() >= ::vitadaw::midi::maxControls)
+                    return "Controller outside MIDI region bounds";
+                parsed.push_back({std::llround(time),
+                    m.isController() ? m.getControllerNumber() : ::vitadaw::midi::pitchBend,
+                    m.isController() ? m.getControllerValue() : m.getPitchWheelValue(), m.getChannel()});
+                if (!parsed.back().valid()) return "Invalid controller data";
+                continue;
+            }
             if (!(time >= 0 && time <= lastTick) ||
                 !pairing.add({std::llround(time), m.getNoteNumber(),
                               m.isNoteOn() ? m.getVelocity() : 0, m.getChannel()}, false))
@@ -223,14 +246,15 @@ std::string load(const std::filesystem::path& path, Notes& notes) {
     }
     if (pairing.notes.empty()) return "No MIDI notes found";
     if (auto error = validate(pairing.notes); !error.empty()) return error;
+    if (controls) controls->swap(parsed);
     notes.swap(pairing.notes);
     return {};
 }
 
 std::string exportSmf(const std::filesystem::path& path, const Notes& notes,
-                      const musical::MusicalTimeMap& map) {
+                      const musical::MusicalTimeMap& map, const Controls& controls) {
     juce::MemoryBlock smf;
-    if (auto error = encode(notes, map, smf); !error.empty()) return error;
+    if (auto error = encode(notes, map, smf, controls); !error.empty()) return error;
     return publish(path, smf);
 }
 

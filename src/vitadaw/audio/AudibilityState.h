@@ -10,7 +10,7 @@
 namespace vitadaw::audio {
 
 inline constexpr std::size_t audibilityTrackCapacity = 256;
-inline constexpr std::size_t audibilityBusCapacity = 64;
+inline constexpr std::size_t audibilityBusCapacity = 128;
 inline constexpr std::size_t audibilitySendCapacity = 1024;
 inline constexpr std::size_t audibilityMasterDestination =
     std::numeric_limits<std::size_t>::max();

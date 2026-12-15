@@ -377,6 +377,101 @@ void automationOperations() {
         {1}, {{pcm.data(), nullptr}}, 1, {pcm.size()}, timeline::SampleRate{48000},
         media::AudioChannelLayout::mono};
     check(renderFirstSample(*restored.project, source) > 0, "restored automation allocates nothing in callback");
+    const auto curves = mixer::TrackAutomation::curves(
+        {{{0},-3},{{11},-18},{{19},0}}, {{{0},-1},{{9},1},{{46},0}});
+    const SetTrackAutomation write{{1}, {}, {}, false, curves};
+    const auto prior = app.history().currentStateToken();
+    engine.failCommit = true;
+    check(app.handle(write).status == CommandStatus::rejected &&
+          app.project().tracks()[0].automation == ramp &&
+          app.history().currentStateToken() == prior, "automation points commit failure is atomic");
+    ok(write);
+    check(app.project().tracks()[0].automation == curves &&
+          engine.active->specification.tracks[0].automation == curves, "points installed in prepared graph");
+    check(app.handle(target).status == CommandStatus::rejected,
+          "legacy target cannot overwrite a point edit");
+    ok(Undo{});
+    check(app.project().tracks()[0].automation == ramp, "undo point edit back to old ramp");
+    ok(Redo{});
+    check(app.project().tracks()[0].automation == curves, "redo restores both curves");
+    ok(SetLoopRangeMusical{{2048},{8192}});
+    check(app.project().tracks()[0].automation == curves, "absolute points unaffected by locator change");
+    const auto pointsDoc = persistence::serializeProject(app.project(), "/tmp/synthetic.vitadaw");
+    auto loaded = persistence::deserializeProject(pointsDoc.bytes);
+    check(pointsDoc.result.success() && loaded.result.success() &&
+          loaded.project->tracks()[0].automation == curves &&
+          renderFirstSample(*loaded.project, source) > 0.0F, "points restored, no allocation in callback");
+    auto corrupt = pointsDoc.bytes;
+    const auto pos = corrupt.find(R"("frame": "19")");
+    check(pos != std::string::npos, "stored automation position found");
+    corrupt.replace(pos, std::string(R"("frame": "19")").size(), R"("frame": "11")");
+    check(!persistence::deserializeProject(corrupt).result.success(), "duplicate frame rejected on load");
+    auto invalidPoints = write;
+    invalidPoints.envelope->gainPoints[1].value = std::numeric_limits<float>::quiet_NaN();
+    check(app.handle(invalidPoints).status == CommandStatus::rejected, "nonfinite interior gain refused");
+    invalidPoints = write;
+    invalidPoints.envelope->panPoints[1].value = -1.01F;
+    check(app.handle(invalidPoints).status == CommandStatus::rejected, "invalid interior pan refused");
+    invalidPoints = write;
+    invalidPoints.envelope->panPoints[1].frame.value = -1;
+    check(app.handle(invalidPoints).status == CommandStatus::rejected, "negative interior frame refused");
+    mixer::AutomationPoints many;
+    for (std::size_t n = 0; n <= mixer::maximumPointsPerLane; ++n)
+        many.push_back({{static_cast<std::int64_t>(n)}, 0});
+    check(!mixer::TrackAutomation::curves(many, {}).isValid(), "bounded lane capacity");
+    many.pop_back();
+    check(mixer::TrackAutomation::curves(many, {}).isValid(), "exact lane capacity accepted");
+    auto off = write;
+    off.envelope->enabled = false;
+    ok(off);
+    auto mutedDoc = persistence::serializeProject(app.project(), "/tmp/synthetic.vitadaw");
+    auto disabled = persistence::deserializeProject(mutedDoc.bytes);
+    check(disabled.result.success() && disabled.project->tracks()[0].automation == off.envelope,
+          "read bypass retains all points on disk");
+    ok(clear);
+    check(!app.project().tracks()[0].automation, "clear both lanes");
+    ok(Undo{});
+    check(app.project().tracks()[0].automation == off.envelope, "clear reversible including read state");
+    ok(Undo{});
+    check(app.project().tracks()[0].automation == curves, "read bypass is undoable");
+}
+
+void trackIdentityOperations() {
+    using namespace commands;
+    TestEngine engine;
+    application::DawApplication app{engine, timeline::SampleRate{48000}};
+    const auto ok = [&](const Command& cmd) {
+        check(app.handle(cmd).status == CommandStatus::accepted, "identity command accepted");
+    };
+    ok(AddAudioTrack{"Track"});
+    const auto before = app.timelineRevision();
+    const auto* initialPlan = engine.active.get();
+    for (const auto& invalid : std::array<SetTrackIdentity, 6>{{
+            {{1}, "   ", 1}, {{1}, "X", 9}, {{1}, "A\nB", 8}, {{1}, "X\xff", 2},
+            {{3}, "Ghost", 1}, {{1}, std::string(4097, 'a'), 3}}})
+        check(app.handle(invalid).status == CommandStatus::rejected, "invalid identity rejected");
+    ok(SetTrackIdentity{{1}, "Track", 0});
+    check(before == app.timelineRevision(), "identity validation and no-op leave history alone");
+    ok(SetTrackIdentity{{1}, "Mástil", 3});
+    check(app.timelineSnapshot().tracks[0].name == "Mástil" &&
+          app.project().tracks()[0].colour == 3 && app.history().undoLabel() == "history.trackIdentity",
+          "identity visible in model");
+    ok(Undo{});
+    check(app.project().tracks()[0].name == "Track" && !app.project().tracks()[0].colour,
+          "identity restored in one undo");
+    ok(Redo{});
+    check(engine.active.get() == initialPlan, "identity edits never replace audio plan");
+    ok(AddAudioTrack::duplicate({1}));
+    check(app.project().tracks()[1].colour == 3, "copy inherits explicit colour");
+    const auto encoded = persistence::serializeProject(app.project(), "/tmp/synthetic.vitadaw");
+    const auto read = persistence::deserializeProject(encoded.bytes);
+    check(encoded.result.success() && read.result.success() && read.project->tracks()[0].colour == 3 &&
+          read.project->tracks()[0].name == "Mástil", "name and colour round-trip");
+    auto malformed = encoded.bytes;
+    const auto at = malformed.find(R"("colour": "3")");
+    check(at != std::string::npos, "custom colour encoded");
+    malformed.replace(at, std::string(R"("colour": "3")").size(), R"("colour": "256")");
+    check(!persistence::deserializeProject(malformed).result.success(), "bad palette index rejected");
 }
 
 void duplicateTrackOperations() {
@@ -1089,6 +1184,7 @@ void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); 
 int main() {
     applicationOperations();
     automationOperations();
+    trackIdentityOperations();
     duplicateTrackOperations();
     markerOperations();
     moveAndFailureOperations();

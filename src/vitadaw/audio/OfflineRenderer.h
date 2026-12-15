@@ -18,6 +18,12 @@ struct OfflineRenderRequest {
     timeline::SampleRate sampleRate;
     std::uint32_t outputChannelCount{2};
     std::size_t processingBlockSize{defaultProcessingBlockCapacity};
+    // Mix at project rate, then band-limit and resample the final bus.
+    // Equal rates bypass conversion. Default preserves the legacy path.
+    bool highQualityResampling{};
+    // Discard the graph's initial latency and drain it at the end, before
+    // output resampling. False keeps the historical realtime-aligned timing.
+    bool trimProcessingLatency{};
 };
 
 struct OfflineRenderCallbacks {

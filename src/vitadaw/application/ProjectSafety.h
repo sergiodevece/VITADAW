@@ -23,8 +23,9 @@ public:
     static constexpr auto interval = std::chrono::seconds{60};
 
     [[nodiscard]] bool due(Clock::time_point now, bool dirty, std::uint64_t revision,
-                           audio::RecordingPhase phase, transport::PlaybackState playback) noexcept {
-        if (!dirty || lastSaved_ == revision) {
+                           audio::RecordingPhase phase, transport::PlaybackState playback,
+                           std::uint64_t nativeRevision = 0) noexcept {
+        if (!dirty || (lastSaved_ == revision && lastNative_ == nativeRevision)) {
             deadline_.reset();
             return false;
         }
@@ -36,10 +37,15 @@ public:
         return true;
     }
 
-    void saved(std::uint64_t revision) noexcept { lastSaved_ = revision; deadline_.reset(); }
+    void saved(std::uint64_t revision, std::uint64_t nativeRevision = 0) noexcept {
+        lastSaved_ = revision;
+        lastNative_ = nativeRevision;
+        deadline_.reset();
+    }
 
 private:
     std::optional<Clock::time_point> deadline_;
     std::optional<std::uint64_t> lastSaved_;
+    std::uint64_t lastNative_{};
 };
 } // namespace vitadaw::application

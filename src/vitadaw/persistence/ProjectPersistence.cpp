@@ -1,4 +1,6 @@
 #include "vitadaw/persistence/ProjectPersistence.h"
+#include "vitadaw/audio/PreparedProcessingPlan.h"
+#include "vitadaw/midi/MidiRegionJson.h"
 #include "vitadaw/processors/GainProcessor.h"
 #include "vitadaw/processors/AudioPro.h"
 #include <nlohmann/json.hpp>
@@ -13,6 +15,12 @@ namespace vitadaw::persistence {
 namespace {
 // JSON containers are capped independently; input/output <=16 MiB, strings and
 // bounded DTOs occupy the remaining headroom of the 128 MiB document envelope.
+constexpr std::size_t maximumStringBytes = 8 * 1024 * 1024;
+constexpr std::size_t maximumNodes = 500000;
+constexpr std::size_t legacyBusCapacity = 64;
+constexpr std::size_t chunkBytes = 2048;
+constexpr std::size_t maximumExternalChunks =
+    (processors::maximumExternalStateBytes + chunkBytes - 1) / chunkBytes;
 thread_local std::size_t jsonBytes{};
 template<class T> struct BudgetAllocator {
     using value_type = T;
@@ -125,24 +133,66 @@ J destination(const routing::OutputDestination& value) {
     if (value.kind==routing::DestinationKind::master) return J{{"kind","master"}};
     return J{{"kind","bus"},{"id",std::to_string(value.bus.value)}};
 }
-processors::InsertChain chain(const J& j) {
-    array(j,16); processors::InsertChain result;
+// Lowercase hex preserves arbitrary bytes while keeping every lexical string
+// within the existing 4 KiB guard. Only the final chunk can be short.
+J encodeExternalState(const std::vector<std::uint8_t>& bytes) {
+    constexpr auto digits = "0123456789abcdef";
+    J chunks = J::array();
+    for (std::size_t pos = 0; pos < bytes.size();) {
+        const auto count = std::min(chunkBytes, bytes.size() - pos);
+        std::string text;
+        text.reserve(count * 2);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto value = bytes[pos++];
+            text.push_back(digits[value >> 4]);
+            text.push_back(digits[value & 15]);
+        }
+        chunks.push_back(std::move(text));
+    }
+    return chunks;
+}
+std::vector<std::uint8_t> decodeExternalState(const J& chunks) {
+    array(chunks, maximumExternalChunks);
+    const auto hex = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        invalid("serializedState");
+    };
+    std::vector<std::uint8_t> bytes;
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+        const auto text = string(chunks.at(i));
+        if (text.empty() || text.size() % 2 != 0 ||
+            (i + 1 < chunks.size() && text.size() != chunkBytes * 2) ||
+            text.size() / 2 > processors::maximumExternalStateBytes - bytes.size())
+            invalid("serializedState");
+        for (std::size_t k = 0; k < text.size(); k += 2)
+            bytes.push_back(static_cast<std::uint8_t>((hex(text[k]) << 4) | hex(text[k + 1])));
+    }
+    return bytes;
+}
+processors::InsertChain chain(const J& j, unsigned version) {
+    array(j,audio::maximumPreparedProcessorsPerChain); processors::InsertChain result;
     for (const auto& entry : j) {
         fields(entry,{"id","typeId","bypassed","parameters","serializedState"});
         processors::ProcessorState p;
         p.id={integer(entry.at("id"))}; p.type={string(entry.at("typeId"))};
         const auto schema = processors::audioProParameters(p.type.identifier);
-        if (p.type.identifier != processors::internalGainProcessorType && schema.empty())
+        const bool external = version >= 5 && p.type.identifier == processors::externalEffectType;
+        if (!external && p.type.identifier != processors::internalGainProcessorType && schema.empty())
             invalid("typeId",PersistenceCode::processorUnavailable);
         p.bypassed=boolean(entry.at("bypassed"));
-        if (string(entry.at("serializedState"))!="") invalid("serializedState");
-        array(entry.at("parameters"),schema.empty() ? 1 : schema.size());
+        if (external) p.serializedState = decodeExternalState(entry.at("serializedState"));
+        else if (!string(entry.at("serializedState")).empty()) invalid("serializedState");
+        array(entry.at("parameters"), external ? processors::maximumExternalParameters
+                                               : (schema.empty() ? 1 : schema.size()));
         for (const auto& parameter : entry.at("parameters")) {
             fields(parameter,{"id","value"});
             const auto id=integer(parameter.at("id"));
             if (id>UINT32_MAX) invalid("parameter/id");
             p.parameters.push_back({{static_cast<std::uint32_t>(id)},real(parameter.at("value"))});
         }
+        if (external && !processors::validExternalEffectState(p))
+            invalid("externalEffect", PersistenceCode::semanticValidationFailed);
         result.processors.push_back(std::move(p));
     }
     return result;
@@ -155,7 +205,9 @@ J chain(const processors::InsertChain& c) {
         std::sort(ordered.begin(),ordered.end(),[](auto a,auto b){return a.id<b.id;});
         for (auto param : ordered) params.push_back({{"id",std::to_string(param.id.value)},{"value",param.value}});
         result.push_back({{"id",std::to_string(p.id.value)},{"typeId",p.type.identifier},
-            {"bypassed",p.bypassed},{"parameters",std::move(params)},{"serializedState",""}});
+            {"bypassed",p.bypassed},{"parameters",std::move(params)},
+            {"serializedState",p.type.identifier == processors::externalEffectType
+                ? encodeExternalState(p.serializedState) : J("")}});
     }
     return result;
 }
@@ -190,7 +242,7 @@ struct Guard : nlohmann::json_sax<J> {
     std::string lastKey;
     std::size_t nodes{}, totalStrings{};
     PersistenceCode failure{PersistenceCode::parseError};
-    bool value() { if (++nodes>500000) {failure=PersistenceCode::capacityExceeded;return false;}
+    bool value() { if (++nodes>maximumNodes) {failure=PersistenceCode::capacityExceeded;return false;}
         if (!levels.empty() && !levels.back().object && ++levels.back().count>levels.back().limit) {
             failure=PersistenceCode::capacityExceeded;return false;} return true; }
     bool null() override { return value(); }
@@ -200,7 +252,7 @@ struct Guard : nlohmann::json_sax<J> {
     bool number_float(number_float_t n,const string_t&) override {return std::isfinite(n)&&value();}
     bool string(string_t& s) override {
         totalStrings+=s.size();
-        if (s.size()>4096 || totalStrings>8*1024*1024) { failure=PersistenceCode::capacityExceeded;return false; }
+        if (s.size()>4096 || totalStrings>maximumStringBytes) { failure=PersistenceCode::capacityExceeded;return false; }
         return value();
     }
     bool binary(binary_t&) override {return false;}
@@ -217,9 +269,16 @@ struct Guard : nlohmann::json_sax<J> {
     bool start_array(std::size_t) override {
         if (levels.size()>=32 || !value()) {failure=PersistenceCode::capacityExceeded;return false;}
         const auto limit=lastKey=="tracks" ? 256u : lastKey=="sources" ? 2048u :
-            lastKey=="clips" ? 4096u : lastKey=="buses" ? 64u : lastKey=="sends" ? 1024u :
+            lastKey=="clips" ? 4096u : lastKey=="buses" ? audio::maximumPreparedBuses : lastKey=="sends" ? 1024u :
             lastKey=="tempoEvents" || lastKey=="signatureEvents" ? 4096u :
-            lastKey=="inserts" ? 16u : lastKey=="parameters" ? processors::maximumAudioProParameters : 32768u;
+            lastKey=="inserts" ? audio::maximumPreparedProcessorsPerChain :
+            lastKey=="notes" ? midi::maxNotes : lastKey=="controls" ? midi::maxControls :
+            lastKey=="state" ? midi::maxStateBytes / chunkBytes :
+            lastKey=="serializedState" ? maximumExternalChunks :
+            // Parameter arrays may precede typeId. Decode applies the exact
+            // per-type limit once both fields are available.
+            lastKey=="parameters" ? std::max(processors::maximumAudioProParameters,
+                                             processors::maximumExternalParameters) : 32768u;
         levels.push_back({false,{},0,limit}); return true;
     }
     bool end_array() override {levels.pop_back();return true;}
@@ -263,7 +322,7 @@ ProjectDocument decode(const J& root) {
     else if (version == 2)
         fields(root,{"format","schemaVersion","projectSettings","nextIds","sources","tracks","routing","buses","sends","master","musicalTime"},
                {"writerAppVersion"});
-    else if (version == 3 || version == 4)
+    else if (version == 3 || version == 4 || version == 5)
         fields(root,{"format","schemaVersion","projectSettings","nextIds","sources","tracks","routing","buses","sends","master","musicalTime","loopRange"},
                {"writerAppVersion","markers"});
     else invalid("schemaVersion",PersistenceCode::unsupportedSchema);
@@ -273,7 +332,7 @@ ProjectDocument decode(const J& root) {
     if (root.contains("writerAppVersion")) doc.writerAppVersion=string(root.at("writerAppVersion"));
     auto& data=doc.model;
     if (root.contains("markers")) {
-        if (version != 4) invalid("markers");
+        if (version < 4) invalid("markers");
         array(root.at("markers"), timeline::maximumMarkers);
         for (const auto& m : root.at("markers")) {
             fields(m, {"frame", "name"});
@@ -338,32 +397,65 @@ ProjectDocument decode(const J& root) {
     array(root.at("tracks"),256);
     std::size_t totalClips{};
     for (const auto& t:root.at("tracks")) {
-        fields(t,{"id","name","layout","clips","mix","inserts"},{"automation"});
+        fields(t,{"id","name","layout","clips","mix","inserts"},{"automation","colour","midiRegion"});
         tracks::AudioTrack track;
         track.id={integer(t.at("id"))}; track.name=string(t.at("name")); track.layout=layout(t.at("layout"));
-        const auto& mix=t.at("mix"); fields(mix,{"gainDb","pan","muted","solo"});
+        const auto& mix=t.at("mix"); fields(mix,{"gainDb","pan","muted","solo"},{"polarityInverted"});
         track.mix={{real(mix.at("gainDb"))},{real(mix.at("pan"))},boolean(mix.at("muted")),boolean(mix.at("solo"))};
+        if (mix.contains("polarityInverted")) {
+            if (version < 5) invalid("polarityInverted");
+            track.mix.polarityInverted = boolean(mix.at("polarityInverted"));
+        }
+        if (t.contains("midiRegion")) {
+            if (version < 5) invalid("midiRegion");
+            track.midiRegion = midi::decodeRegion(t.at("midiRegion"));
+            if (!track.midiRegion) invalid("midiRegion");
+        }
+        if (t.contains("colour")) {
+            const auto v = integer(t.at("colour"));
+            if (version < 4 || v > 8) invalid("colour");
+            track.colour = static_cast<std::uint8_t>(v);
+        }
         if (t.contains("automation")) {
-            if (version != 4) invalid("automation");
+            if (version < 4) invalid("automation");
             const auto& a = t.at("automation");
-            fields(a, {"endFrame","gainDb","pan"});
-            const auto end = integer(a.at("endFrame"));
-            if (end > static_cast<std::uint64_t>(timeline::maximumSupportedProjectFrame().value))
-                invalid("automation");
-            track.automation = mixer::TrackAutomation{{static_cast<std::int64_t>(end)},
-                {real(a.at("gainDb"))},{real(a.at("pan"))}};
+            const auto frame = [](const J& n) {
+                const auto pos = integer(n, true);
+                if (pos > static_cast<std::uint64_t>(timeline::maximumSupportedProjectFrame().value))
+                    invalid("automation");
+                return timeline::ProjectFramePosition{static_cast<std::int64_t>(pos)};
+            };
+            if (a.contains("gainPoints")) {
+                fields(a, {"gainPoints","panPoints","enabled"});
+                const auto lane = [&](const J& values) {
+                    array(values, mixer::maximumPointsPerLane);
+                    mixer::AutomationPoints points;
+                    points.reserve(values.size());
+                    for (const auto& v : values) {
+                        fields(v, {"frame","value"});
+                        points.push_back({frame(v.at("frame")), real(v.at("value"))});
+                    }
+                    return points;
+                };
+                track.automation = mixer::TrackAutomation::curves(lane(a.at("gainPoints")),
+                    lane(a.at("panPoints")), boolean(a.at("enabled")));
+            } else {
+                fields(a, {"endFrame","gainDb","pan"});
+                track.automation = mixer::TrackAutomation{frame(a.at("endFrame")),
+                    {real(a.at("gainDb"))},{real(a.at("pan"))}};
+            }
             if (!track.automation->isValid()) invalid("automation");
         }
-        track.inserts=chain(t.at("inserts")); array(t.at("clips"),4096);
+        track.inserts=chain(t.at("inserts"), version); array(t.at("clips"),4096);
         totalClips+=t.at("clips").size(); if(totalClips>32768) invalid("clips",PersistenceCode::capacityExceeded);
         for (const auto& c:t.at("clips")) {
-            if (version == 4) fields(c,{"id","sourceId","projectStartFrames","durationProjectFrames","sourceOffsetFrames","envelope"});
+            if (version >= 4) fields(c,{"id","sourceId","projectStartFrames","durationProjectFrames","sourceOffsetFrames","envelope"});
             else fields(c,{"id","sourceId","projectStartFrames","durationProjectFrames","sourceOffsetFrames"});
             const auto start=integer(c.at("projectStartFrames"),true);
             if(start>INT64_MAX) invalid("projectStartFrames");
             track.clips.push_back({{integer(c.at("id"))},{integer(c.at("sourceId"))},
                 {static_cast<std::int64_t>(start)},{number(c.at("durationProjectFrames"))},{number(c.at("sourceOffsetFrames"))}});
-            if (version == 4 && !c.at("envelope").is_null()) {
+            if (version >= 4 && !c.at("envelope").is_null()) {
                 const auto& env = c.at("envelope");
                 fields(env,{"length","offset","in","out","startGain","endGain"});
                 if (number(env.at("length")) <= 0) invalid("envelope");
@@ -377,13 +469,13 @@ ProjectDocument decode(const J& root) {
     for (const auto& r:routing.at("trackOutputs")) {
         fields(r,{"trackId","output"}); data.routing.trackRoutes.push_back({{integer(r.at("trackId"))},destination(r.at("output"))});
     }
-    array(root.at("buses"),64);
+    array(root.at("buses"), version >= 5 ? audio::maximumPreparedBuses : legacyBusCapacity);
     for (const auto& b:root.at("buses")) {
         fields(b,{"id","name","mix","output","inserts"});
         const auto& m=b.at("mix"); fields(m,{"gainDb","balance","muted","solo"});
         data.routing.buses.push_back({{integer(b.at("id"))},string(b.at("name")),
             {{real(m.at("gainDb"))},{real(m.at("balance"))},boolean(m.at("muted")),boolean(m.at("solo"))},
-            destination(b.at("output")),chain(b.at("inserts"))});
+            destination(b.at("output")),chain(b.at("inserts"), version)});
     }
     array(root.at("sends"),1024);
     for (const auto& s:root.at("sends")) {
@@ -400,9 +492,74 @@ ProjectDocument decode(const J& root) {
             {{real(s.at("levelDb"))},boolean(s.at("muted"))}});
     }
     const auto& master=root.at("master"); fields(master,{"gainDb","inserts"});
-    data.masterMix={{real(master.at("gainDb"))}}; data.masterInserts=chain(master.at("inserts"));
+    data.masterMix={{real(master.at("gainDb"))}}; data.masterInserts=chain(master.at("inserts"), version);
     return doc;
 }
+// Reject impossible snapshots before copying many independent 1 MiB states.
+// These are lower bounds on the SAX totals, not extra document restrictions.
+void checkCreativeBudget(const project::ProjectState& project) {
+    auto remaining = maximumStringBytes / 2;
+    auto nodes = maximumNodes;
+    const auto consume = [](std::size_t& budget, std::size_t count, std::size_t cost) {
+        if (count > budget / cost) invalid("document", PersistenceCode::capacityExceeded);
+        budget -= count * cost;
+    };
+    const auto checkChain = [&](const processors::InsertChain& inserts) {
+        for (const auto& p : inserts.processors) {
+            consume(remaining, p.serializedState.size(), 1);
+            consume(nodes, p.parameters.size(), 3);
+        }
+    };
+    for (const auto& track : project.tracks()) {
+        if (track.midiRegion) {
+            const auto& region = *track.midiRegion;
+            consume(remaining, region.state.size(), 1);
+            consume(nodes, region.notes.size(), 6);
+            consume(nodes, region.controls.size(), 5);
+        }
+        checkChain(track.inserts);
+    }
+    for (const auto& bus : project.routing().buses()) checkChain(bus.inserts);
+    checkChain(project.masterInserts());
+}
+
+// Work only on the detached copy. A failed native capture aborts the save
+// instead of replacing the user's document with stale processor state.
+unsigned prepareSnapshot(project::ProjectState::DocumentData& data) {
+    bool creative = data.routing.buses.size() > legacyBusCapacity;
+    bool extended = !data.markers.empty();
+    auto remaining = maximumStringBytes / 2;
+    const auto account = [&](std::size_t bytes) {
+        if (bytes > remaining) invalid("document", PersistenceCode::capacityExceeded);
+        remaining -= bytes;
+    };
+    const auto capture = [&](processors::InsertChain& inserts) {
+        for (auto& p : inserts.processors) {
+            if (p.type.identifier != processors::externalEffectType) continue;
+            if (!processors::captureExternalEffectState(p))
+                invalid("externalEffect", PersistenceCode::processorUnavailable);
+            account(p.serializedState.size());
+            p.externalPermit.reset();
+            creative = true;
+        }
+    };
+    for (auto& track : data.tracks) {
+        if (track.midiRegion) {
+            account(track.midiRegion->state.size());
+            track.midiRegion->liveGrant = 0;
+            creative = true;
+        }
+        if (track.mix.polarityInverted) creative = true;
+        if (track.automation || track.colour != 0) extended = true;
+        for (const auto& clip : track.clips)
+            if (clip.envelope.length > 0) extended = true;
+        capture(track.inserts);
+    }
+    for (auto& bus : data.routing.buses) capture(bus.inserts);
+    capture(data.masterInserts);
+    return creative ? 5u : (extended ? 4u : 3u);
+}
+
 J encode(ProjectDocument doc,const std::filesystem::path& path) {
     auto& d=doc.model;
     J root{{"format","VitaDAWProject"},{"schemaVersion",doc.schemaVersion},{"writerAppVersion",doc.writerAppVersion},
@@ -439,7 +596,7 @@ J encode(ProjectDocument doc,const std::filesystem::path& path) {
         std::sort(t.clips.begin(),t.clips.end(),[](const auto& a,const auto& b){return a.projectStart.value==b.projectStart.value ? a.id<b.id:a.projectStart.value<b.projectStart.value;});
         for(const auto& c:t.clips) { clips.push_back({{"id",std::to_string(c.id.value)},{"sourceId",std::to_string(c.source.value)},
             {"projectStartFrames",std::to_string(c.projectStart.value)},{"durationProjectFrames",c.duration.value},{"sourceOffsetFrames",c.sourceOffset.value}});
-            if (doc.schemaVersion == 4) {
+            if (doc.schemaVersion >= 4) {
                 const auto& e = c.envelope;
                 clips.back()["envelope"] = e.length == 0 ? J(nullptr) :
                     J{{"length",e.length},{"offset",e.offset},{"in",e.fadeIn},{"out",e.fadeOut},
@@ -449,7 +606,19 @@ J encode(ProjectDocument doc,const std::filesystem::path& path) {
         root["tracks"].push_back({{"id",std::to_string(t.id.value)},{"name",t.name},{"layout",layoutName(t.layout)},
             {"clips",std::move(clips)},{"inserts",chain(t.inserts)},
             {"mix",{{"gainDb",t.mix.gain.value},{"pan",t.mix.pan.value},{"muted",t.mix.muted},{"solo",t.mix.solo}}}});
-        if (t.automation)
+        if (t.mix.polarityInverted) root["tracks"].back()["mix"]["polarityInverted"] = true;
+        if (t.midiRegion) root["tracks"].back()["midiRegion"] = midi::encodeRegion<J>(*t.midiRegion);
+        if (t.colour != 0) root["tracks"].back()["colour"] = std::to_string(t.colour);
+        if (t.automation && t.automation->hasPoints()) {
+            const auto lane = [](const mixer::AutomationPoints& points) {
+                J result = J::array();
+                for (const auto& p : points)
+                    result.push_back({{"frame",std::to_string(p.frame.value)},{"value",p.value}});
+                return result;
+            };
+            root["tracks"].back()["automation"] = J{{"gainPoints",lane(t.automation->gainPoints)},
+                {"panPoints",lane(t.automation->panPoints)},{"enabled",t.automation->enabled}};
+        } else if (t.automation)
             root["tracks"].back()["automation"] = J{{"endFrame",std::to_string(t.automation->end.value)},
                 {"gainDb",t.automation->gain.value},{"pan",t.automation->pan.value}};
     }
@@ -487,19 +656,30 @@ DocumentResult deserializeProject(std::string_view bytes) {
       catch(const J::exception&) { return {{PersistenceCode::schemaValidationFailed,PersistencePhase::parse},{}}; }
       catch(...) { return {{PersistenceCode::semanticValidationFailed,PersistencePhase::validate},{}}; }
 }
-SerializationResult serializeProject(const project::ProjectState& project,const std::filesystem::path& path) {
+bool capturePortableState(project::ProjectState::DocumentData& data) noexcept {
+    try {
+        static_cast<void>(prepareSnapshot(data));
+        return true;
+    } catch (...) { return false; }
+}
+SerializationResult serializeProject(const project::ProjectState& project,const std::filesystem::path& path, MediaPaths paths) {
     try {
         if(!path.is_absolute()) return {{PersistenceCode::schemaValidationFailed,PersistencePhase::validate},{}};
+        checkCreativeBudget(project);
         auto data=project.documentData();
         if(!project::ProjectState::fromDocumentData(data)) return {{PersistenceCode::semanticValidationFailed,PersistencePhase::validate},{}};
-        unsigned version = data.markers.empty() ? 3 : ProjectDocument::currentSchemaVersion;
-        for (const auto& track : data.tracks) {
-            if (track.automation) version=ProjectDocument::currentSchemaVersion;
-            for (const auto& c : track.clips)
-                if (c.envelope.length > 0) version=ProjectDocument::currentSchemaVersion;
-        }
+        const auto version = prepareSnapshot(data);
         DocumentTree tree{encode({version,VITADAW_VERSION,std::move(data)},path)};
         auto& root=tree.value;
+        if (paths == MediaPaths::relativeOnly) {
+            for (auto& source : root.at("sources")) {
+                auto& ref = source.at("media");
+                if (!ref.contains("relativePath") ||
+                    std::filesystem::path(ref.at("relativePath").get<std::string>()).parent_path() != "Audio")
+                    return {{PersistenceCode::semanticValidationFailed,PersistencePhase::validate},{}};
+                ref.erase("absoluteFallback");
+            }
+        }
         // Explicit schema validation on Save also catches unsupported media fields.
         static_cast<void>(decode(root));
         auto bytes=root.dump(2); bytes+='\n';

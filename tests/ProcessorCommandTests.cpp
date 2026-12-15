@@ -4,6 +4,7 @@
 
 #if defined(VITADAW_AUDIO_PRO_UI_SMOKE)
 #include "vitadaw/platform/juce/InsertWindow.h"
+#include "vitadaw/platform/juce/MixerPanel.h"
 #endif
 
 #include <algorithm>
@@ -184,6 +185,74 @@ bool accepted(const commands::CommandResult& result) {
 }
 
 #if defined(VITADAW_AUDIO_PRO_UI_SMOKE)
+#include "StudioChannelUISmoke.h"
+
+void consoleSmoke() {
+    juce::ScopedJuceInitialiser_GUI gui;
+    FakeControl engine;
+    application::DawApplication app{engine, timeline::SampleRate{48000.0}};
+    commands::CommandDispatcher dispatcher{app};
+    using namespace platform::juce_adapter;
+    MixerPanel desk{app};
+    desk.setVisible(true);
+    int dispatched=0;
+    desk.issue=[&](const commands::Command& c) {
+        ++dispatched;
+        (void)dispatcher.dispatch(c);
+    };
+    for(int i=0;i<10;++i)
+        check(accepted(dispatcher.dispatch(commands::AddAudioTrack{"Channel"+std::to_string(i)})),
+              "create tracks for scrolling console");
+    const auto id=app.project().tracks().front().id;
+    const auto last=app.project().tracks().back().id;
+    desk.selectedTrack=[last]{return last;};
+    mixer::MeterSnapshot m;
+    m.master={0.3f,1.10f};
+    m.tracks[0]={id,{.2f,.15f}};
+    m.trackCount=1;
+    desk.setBounds(0,0,875,401);
+    desk.update(m);
+    // Inspect the actual JUCE controls including off-screen strips.
+    const auto scan=[&](auto&& self,juce::Component& parent,auto& visit)->void{
+        for(auto* c:parent.getChildren()) {
+            visit(c);
+            self(self,*c,visit);
+        }
+    };
+    int meters=0;
+    bool scrolled=false;
+    juce::Slider* fader{};
+    juce::TextButton* clear{};
+    console::PeakMeter* master{};
+    auto collect=[&](juce::Component* c) {
+        if(auto* v=dynamic_cast<juce::Viewport*>(c)) scrolled|=v->getViewPositionX()>0;
+        if(auto* meter=dynamic_cast<console::PeakMeter*>(c)) {
+            ++meters;
+            if(meter->overloaded()) master=meter;
+            check(meter->getHeight()>95,"meter never collapses");
+        }
+        if(auto* s=dynamic_cast<juce::Slider*>(c); s && s->getTitle()=="Channel gain" && !fader) fader=s;
+        if(auto* b=dynamic_cast<juce::TextButton*>(c); b && b->getButtonText()=="Reset all peaks") clear=b;
+    };
+    scan(scan,desk,collect);
+    check(meters==11 && scrolled && master && fader && clear,"visible strips, selected track and master");
+    desk.update({});
+    check(master->overloaded() && master->maximum()==1.10f,"peak holds after silence");
+    clear->onClick();
+    check(!master->overloaded() && master->maximum()==0.f,"clear peak hold");
+    check(fader->getDoubleClickReturnValue()==0 && fader->getMinimum()==-100 && fader->getMaximum()==12,
+          "calibrated unity reset and fader bounds");
+    const auto original=fader->getValue();
+    fader->setValue(-12.0,juce::sendNotificationSync);
+    check(dispatched==1 && fader->getValue()==original,"rejected mixer queue edit rolled back");
+    for(auto bounds : {juce::Rectangle<int>{0,0,875,401},juce::Rectangle<int>{0,0,1360,568}}) {
+        desk.setBounds(bounds);
+        check(desk.createComponentSnapshot(bounds).isValid(),"console snapshot");
+    }
+    desk.resetForProject();
+    desk.update({});
+    std::cout << "Studio console controls passed\n";
+}
 void insertPanelSmoke() {
     juce::ScopedJuceInitialiser_GUI gui;
     FakeControl engine;
@@ -211,6 +280,10 @@ void insertPanelSmoke() {
     };
     button("+ G80")->onClick();
     edit("Bass", 6.5);
+    button("On")->onClick();
+    check(app.project().findProcessor({1})->bypassed,"slot bypass");
+    button("Off")->onClick();
+    check(!app.project().findProcessor({1})->bypassed,"slot re-enable");
     button("+ LAB-T")->onClick();
     edit("Attack", 60.0);
     edit("Drive", 5.5);
@@ -254,7 +327,9 @@ void insertPanelSmoke() {
 
 int main() {
 #if defined(VITADAW_AUDIO_PRO_UI_SMOKE)
+    consoleSmoke();
     insertPanelSmoke();
+    studioChannelSmoke();
 #endif
     FakeControl engine;
     application::DawApplication application{
@@ -388,6 +463,54 @@ int main() {
           accepted(dispatcher.dispatch(commands::SetProcessorBypass{labT, true})) &&
           engine.find(labT)->bypassed, "live gain in dB, drive and bypass");
 
+    application.enableStudioMixHistory();
+    check(accepted(dispatcher.dispatch(commands::Stop{})), "stop before Studio history tests");
+    application.beginMixGesture();
+    check(accepted(dispatcher.dispatch(commands::SetProcessorParameter{g80,{1},-4})) &&
+          accepted(dispatcher.dispatch(commands::SetProcessorParameter{g80,{1},-2})),
+          "Studio continuous processor parameter gesture");
+    application.endMixGesture();
+    check(application.history().size()==1 &&
+          accepted(dispatcher.dispatch(commands::SetProcessorBypass{labT,false})) &&
+          accepted(dispatcher.dispatch(commands::Undo{})) && engine.find(labT)->bypassed &&
+          accepted(dispatcher.dispatch(commands::Undo{})) && engine.find(g80)->parameters[0].value==-6,
+          "Studio processor edit and bypass undo restore live processor state");
+    engine.acceptLightweight=false;
+    const auto cursor=application.history().cursor();
+    check(!accepted(dispatcher.dispatch(commands::SetProcessorParameter{g80,{1},2})) &&
+          !accepted(dispatcher.dispatch(commands::SetProcessorBypass{labT,false})) &&
+          application.history().cursor()==cursor && application.canRedo() &&
+          application.project().findProcessor(g80)->parameters[0].value==-6,
+          "Studio failed processor publication leaves history and model unchanged");
+    engine.acceptLightweight=true;
+    check(accepted(dispatcher.dispatch(commands::Redo{})) && accepted(dispatcher.dispatch(commands::Redo{})) &&
+          !engine.find(labT)->bypassed && engine.find(g80)->parameters[0].value==-2,
+          "Studio processor history remains redoable");
+
+    const auto seed = application.history().currentStateToken();
+    check(accepted(dispatcher.dispatch(commands::AddProcessor{track,{"vitalab.lab-t.v1"}})),
+          "Studio add processor");
+    const auto added = application.project().findTrack(track)->inserts.processors.back().id;
+    check(accepted(dispatcher.dispatch(commands::MoveProcessor{added,0})) &&
+          accepted(dispatcher.dispatch(commands::RemoveProcessor{g80})) &&
+          !engine.find(g80) && accepted(dispatcher.dispatch(commands::Undo{})) &&
+          engine.find(g80) && engine.find(g80)->parameters[0].value==-2 &&
+          application.project().findTrack(track)->inserts.processors.front().id==added &&
+          accepted(dispatcher.dispatch(commands::Undo{})) &&
+          application.project().findTrack(track)->inserts.processors.back().id==added &&
+          accepted(dispatcher.dispatch(commands::Undo{})) && !engine.find(added) &&
+          application.history().currentStateToken()==seed,
+          "Studio undo insert removal, reordering and addition preserves parameter history");
+    check(accepted(dispatcher.dispatch(commands::Redo{})) && engine.find(added) &&
+          accepted(dispatcher.dispatch(commands::Redo{})) &&
+          accepted(dispatcher.dispatch(commands::Redo{})) && !engine.find(g80),
+          "Studio redo restores insert order and identities on actual plan");
+    check(accepted(dispatcher.dispatch(commands::RemoveProcessor{labT})) &&
+          accepted(dispatcher.dispatch(commands::Undo{})) && engine.find(labT) &&
+          accepted(dispatcher.dispatch(commands::RemoveProcessor{{3}})) &&
+          accepted(dispatcher.dispatch(commands::Undo{})) && engine.find({3}),
+          "Studio undo bus and master insert removal");
+    std::cout << "PASS Studio insert history: track, bus, master, parameter state, reorder and redo\n";
     std::cout << "Processor command tests passed\n";
     return EXIT_SUCCESS;
 }

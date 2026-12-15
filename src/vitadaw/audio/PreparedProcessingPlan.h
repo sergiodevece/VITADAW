@@ -15,13 +15,15 @@
 #include <string>
 #include <vector>
 
+namespace vitadaw::midi { struct Schedule; class Instrument; }
+
 namespace vitadaw::audio {
 
 inline constexpr std::size_t maximumPreparedTracks = 256;
 inline constexpr std::size_t maximumPreparedSources = 2048;
 inline constexpr std::size_t maximumPreparedClips = 32768;
 inline constexpr std::size_t maximumPreparedClipsPerTrack = 4096;
-inline constexpr std::size_t maximumPreparedBuses = 64;
+inline constexpr std::size_t maximumPreparedBuses = 128;
 inline constexpr std::size_t maximumPreparedSends = 1024;
 inline constexpr std::size_t maximumPreparedSendsPerTrack = 64;
 inline constexpr std::size_t maximumPreparedSendsPerBus = 64;
@@ -44,6 +46,9 @@ struct ProcessingPlanTrackSpecification {
     media::AudioChannelLayout layout{media::AudioChannelLayout::mono};
     std::vector<clips::AudioClip> clips;
     std::optional<mixer::TrackAutomation> automation{};
+    // Processing frames actually incurred before inserts, e.g. an instrument.
+    processors::ProcessingFrameCount sourceLatency{};
+    std::shared_ptr<const midi::Schedule> midiSchedule{};
 };
 
 struct ProcessingPlanSourceSpecification {
@@ -102,6 +107,14 @@ struct PreparedLatencyRange {
     bool operator==(const PreparedLatencyRange&) const = default;
 };
 
+enum class RouteLatencyCompensation : std::uint8_t { disabled, enabled };
+
+// Only nonzero differences consume runtime delay storage.
+struct PreparedRouteDelay {
+    std::size_t frames{};
+    std::size_t runtimeIndex{};
+};
+
 struct PreparedTrackRoute {
     PreparedTrackView source;
     mixer::PreparedTrackAutomation automation{};
@@ -115,6 +128,9 @@ struct PreparedTrackRoute {
     PreparedLatencyRange preFaderTapLatency;
     PreparedLatencyRange postFaderTapLatency;
     PreparedLatencyRange mainOutputLatency;
+    PreparedRouteDelay outputDelay{};
+    processors::ProcessingFrameCount sourceLatency{};
+    std::shared_ptr<midi::Instrument> instrument{};
 };
 
 enum class PreparedSendSourceKind : std::uint8_t { track, bus };
@@ -130,6 +146,7 @@ struct PreparedSendDescriptor {
     std::size_t audibilityIndex{};
     mixer::PreparedSendMixState mix;
     PreparedLatencyRange sourceTapLatency;
+    PreparedRouteDelay outputDelay{};
 };
 
 struct PreparedSendIndex {
@@ -149,6 +166,7 @@ struct PreparedBusNode {
     PreparedLatencyRange preFaderTapLatency;
     PreparedLatencyRange postFaderTapLatency;
     PreparedLatencyRange mainOutputLatency;
+    PreparedRouteDelay outputDelay{};
 };
 
 struct PreparedProcessorDescriptor {
@@ -196,6 +214,7 @@ struct PreparedProcessingPlan {
     PreparedLatencyRange masterInputLatency;
     PreparedLatencyRange masterOutputLatency;
     PreparedAudibilityState audibility;
+    RouteLatencyCompensation compensation{RouteLatencyCompensation::disabled};
 };
 
 [[nodiscard]] inline bool processingPlanSupportsClock(
@@ -249,6 +268,34 @@ struct ProcessorRuntime {
     bool bypassed{};
 };
 
+// Stereo contributions are delayed after the tap and its gain. Reset only
+// invalidates history, so a seek has bounded cost independent of delay length.
+class RouteDelayLine {
+public:
+    explicit RouteDelayLine(std::size_t frames) : samples_(frames) {}
+
+    void reset() noexcept { cursor_ = filled_ = 0; }
+    void process(float& left, float& right) noexcept {
+        auto& sample = samples_[cursor_];
+        const float inputL = left;
+        const float inputR = right;
+        if (filled_ == samples_.size()) {
+            left = sample[0];
+            right = sample[1];
+        } else {
+            left = right = 0.0F;
+            ++filled_;
+        }
+        sample = {inputL, inputR};
+        if (++cursor_ == samples_.size()) cursor_ = 0;
+    }
+
+private:
+    std::vector<std::array<float, 2>> samples_;
+    std::size_t cursor_{};
+    std::size_t filled_{};
+};
+
 struct ProcessingPlanRuntime {
     std::vector<StereoWorkBuffer> buses;
     std::vector<SendMixSmoother> sendMix;
@@ -256,6 +303,16 @@ struct ProcessingPlanRuntime {
     std::vector<DspFramePosition> projectPositions;
     std::vector<ProcessorNodeScratch> processorScratch;
     std::vector<ProcessorRuntime> processors;
+    std::vector<RouteDelayLine> routeDelays;
+    std::uint64_t seekPreroll{};
+
+    void adoptRouteDelays(const PreparedProcessingPlan& next,
+                          const PreparedProcessingPlan& previous,
+                          ProcessingPlanRuntime& previousRuntime) noexcept;
+
+    void compensate(PreparedRouteDelay delay, float& left, float& right) noexcept {
+        if (delay.frames != 0) routeDelays[delay.runtimeIndex].process(left, right);
+    }
 
     ProcessingPlanRuntime(std::size_t busCount, std::size_t sendCount,
                           std::size_t nodeCount, std::size_t capacity);
@@ -276,12 +333,15 @@ struct ProcessingPlanPreparationResult {
     [[nodiscard]] bool success() const noexcept { return prepared != nullptr; }
 };
 
+// The original PreparedTrackView API remains an uncompensated control by
+// default. Applications and offline export use the source-catalog API below.
 [[nodiscard]] ProcessingPlanPreparationResult prepareProcessingPlan(
     const ProcessingPlanSpecification& specification,
     std::span<const PreparedTrackView> sources,
     std::size_t blockCapacity = defaultProcessingBlockCapacity,
     std::size_t memoryBudgetBytes = defaultProcessingMemoryBudgetBytes,
-    const processors::IAudioProcessorFactory* processorFactory = nullptr)
+    const processors::IAudioProcessorFactory* processorFactory = nullptr,
+    RouteLatencyCompensation compensation = RouteLatencyCompensation::disabled)
     noexcept;
 
 [[nodiscard]] ProcessingPlanPreparationResult prepareProcessingPlanFromSources(
@@ -289,7 +349,8 @@ struct ProcessingPlanPreparationResult {
     std::span<const PreparedSourceView> sources,
     std::size_t blockCapacity = defaultProcessingBlockCapacity,
     std::size_t memoryBudgetBytes = defaultProcessingMemoryBudgetBytes,
-    const processors::IAudioProcessorFactory* processorFactory = nullptr)
+    const processors::IAudioProcessorFactory* processorFactory = nullptr,
+    RouteLatencyCompensation compensation = RouteLatencyCompensation::enabled)
     noexcept;
 
 } // namespace vitadaw::audio

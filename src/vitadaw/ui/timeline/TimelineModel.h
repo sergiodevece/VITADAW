@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vitadaw/audio/RecordingTypes.h"
 #include "vitadaw/commands/Command.h"
 #include "vitadaw/project/ProjectState.h"
 #include "vitadaw/transport/TransportState.h"
@@ -10,6 +11,18 @@
 #include <vector>
 
 namespace vitadaw::ui::timeline {
+
+// Region commands historically also work while paused. Other structural
+// edits require either a stopped transport or live publication support.
+enum class TimelineEdit { arrangement, region };
+[[nodiscard]] constexpr bool canEditTimeline(
+    transport::PlaybackState state, audio::RecordingPhase phase, bool liveEditing,
+    TimelineEdit kind = TimelineEdit::arrangement) noexcept {
+    if (phase == audio::RecordingPhase::prepared || phase == audio::RecordingPhase::capturing ||
+        phase == audio::RecordingPhase::finalizing) return false;
+    return liveEditing || state == transport::PlaybackState::stopped ||
+           (kind == TimelineEdit::region && state == transport::PlaybackState::paused);
+}
 
 struct ClipSnapshot {
     clips::ClipId id;
@@ -68,7 +81,7 @@ struct TimelineSnapshot {
 
 class CoordinateTransform {
 public:
-    static constexpr double minimumPixelsPerSecond = 20.0;
+    static constexpr double minimumPixelsPerSecond = 0.125;
     static constexpr double maximumPixelsPerSecond = 600.0;
 
     CoordinateTransform(::vitadaw::timeline::SampleRate sampleRate = {},

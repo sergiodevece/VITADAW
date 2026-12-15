@@ -40,7 +40,19 @@ commands::CommandResult DawApplication::commitMusicalProject(project::ProjectSta
         else if (value.direction > 0) value.application->session_.history.commitRedo();
         else value.application->session_.history.commitUndo();
     }};
-    if (!audioEngine_.commitPreparedTemporalContext(
+    if (std::any_of(candidate.tracks().begin(), candidate.tracks().end(),
+                    [](const auto& t) { return t.midiRegion.has_value(); })) {
+        auto plan = audioEngine_.prepareProcessingPlan(makePlanSpecification(candidate));
+        if (!plan.success() || !audioEngine_.commitPreparedProjectAndTemporalContext(
+                std::move(plan.prepared), std::move(temporal.prepared), commit))
+            return {CommandStatus::rejected, "Cannot reschedule MIDI", CommandError::preparationFailed};
+        transport_.stopAndRewind();
+        transport_.setDuration(session_.project.duration());
+        session_.loopEnabled = false;
+        session_.metronomeEnabled = false;
+        session_.metronomeLevel = {};
+        pendingAudioCommandSequence_ = audioEngine_.transportSnapshot().lastProcessedCommandSequence;
+    } else if (!audioEngine_.commitPreparedTemporalContext(
             std::move(temporal.prepared), commit))
         return {CommandStatus::rejected, "Temporal context commit failed",
                 CommandError::preparationFailed};

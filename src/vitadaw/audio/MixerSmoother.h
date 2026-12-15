@@ -10,6 +10,7 @@ inline constexpr double mixerSmoothingSeconds = 0.005;
 class TrackMixSmoother {
 public:
     void reset(mixer::PreparedTrackMixState state) noexcept {
+        polarity_.reset(state.polarityInverted ? -1.f : 1.f);
         gain_.reset(state.linearGain);
         monoLeft_.reset(state.monoLeft);
         monoRight_.reset(state.monoRight);
@@ -21,6 +22,7 @@ public:
 
     void setTarget(mixer::PreparedTrackMixState state,
                    timeline::SampleRate deviceSampleRate) noexcept {
+        polarity_.setTarget(state.polarityInverted ? -1.f : 1.f,deviceSampleRate,mixerSmoothingSeconds);
         gain_.setTarget(state.linearGain, deviceSampleRate,
                         mixerSmoothingSeconds);
         monoLeft_.setTarget(state.monoLeft, deviceSampleRate,
@@ -35,12 +37,15 @@ public:
         solo_ = state.solo;
     }
 
+    // Separate pass because polarity is pre-insert and gain is post-insert.
+    [[nodiscard]] float nextPolarity() noexcept { return polarity_.next(); }
     [[nodiscard]] mixer::PreparedTrackMixState next() noexcept {
         return {gain_.next(), monoLeft_.next(), monoRight_.next(),
-                stereoLeft_.next(), stereoRight_.next(), muted_, solo_};
+                stereoLeft_.next(), stereoRight_.next(), muted_, solo_, polarity_.target()<0};
     }
 
 private:
+    LinearSmoother polarity_;
     LinearSmoother gain_;
     LinearSmoother monoLeft_;
     LinearSmoother monoRight_;
