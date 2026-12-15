@@ -20,6 +20,9 @@
 // in that case's comment.
 
 #include "vitadaw/platform/juce/JuceAudioDeviceAdapter.h"
+#include "vitadaw/platform/files/RecoveryInventory.h"
+
+#include <algorithm>
 #include "vitadaw/application/DawApplication.h"
 #include "vitadaw/commands/CommandDispatcher.h"
 
@@ -91,7 +94,7 @@ public:
         inputChannels_ = input;
         outputChannels_ = output;
         sampleRate_ = rate;
-        bufferSize_ = buffer;
+        bufferSize_ = forcedBuffer > 0 ? forcedBuffer : buffer;
         open_ = true;
         return {};
     }
@@ -119,9 +122,10 @@ public:
     int getXRunCount() const noexcept override { return xruns; }
 
     // One device cycle through JUCE's AudioDeviceManager callback handler.
-    void render(const float* mono, int frames, const std::uint64_t* hostTimeNs) {
+    void render(const float* mono, int frames, const std::uint64_t* hostTimeNs,
+                const float* second = nullptr) {
         if (callback_ == nullptr || !playing_) return;
-        std::array<const float*, 2> input{mono, mono};
+        std::array<const float*, 2> input{mono, second ? second : mono};
         std::array<float, 4096> left{}, right{};
         std::array<float*, 2> output{left.data(), right.data()};
         juce::AudioIODeviceCallbackContext context;
@@ -141,6 +145,7 @@ public:
     }
     void setReportedSampleRate(double rate) noexcept { sampleRate_ = rate; }
 
+    int forcedBuffer{};
     int openCount{};
     int xruns{-1};
 
@@ -176,7 +181,10 @@ public:
         const auto name = output.isNotEmpty() ? output : input;
         if (!names_.contains(name) || (input.isNotEmpty() && !names_.contains(input)))
             return nullptr;
-        return current = new VirtualAudioDevice(name, &current);
+        ++creations;
+        current = new VirtualAudioDevice(name, &current);
+        current->forcedBuffer = forcedBuffer;
+        return current;
     }
 
     void remove(const char* name) {
@@ -188,6 +196,8 @@ public:
         callDeviceChangeListeners();
     }
 
+    int creations{};
+    int forcedBuffer{};
     VirtualAudioDevice* current{};
 
 private:
@@ -218,7 +228,7 @@ namespace vitadaw::platform::juce_adapter {
 // declaration is added for this suite.
 class PersistenceIntegrationAccess {
 public:
-    static bool open(JuceAudioDeviceAdapter& adapter, VirtualAudioDeviceType*& type) {
+    static bool open(JuceAudioDeviceAdapter& adapter, VirtualAudioDeviceType*& type, double rate) {
         auto owned = std::make_unique<VirtualAudioDeviceType>();
         type = owned.get();
         adapter.deviceManager_.addAudioDeviceType(std::move(owned));
@@ -226,7 +236,7 @@ public:
         juce::AudioDeviceManager::AudioDeviceSetup setup;
         setup.outputDeviceName = interfaceA;
         setup.inputDeviceName = interfaceA;
-        setup.sampleRate = 48000.0;
+        setup.sampleRate = rate;
         setup.bufferSize = blockFrames;
         setup.inputChannels.clear();
         setup.useDefaultInputChannels = false;
@@ -290,11 +300,11 @@ const char* phaseName(audio::RecordingPhase phase) {
 
 // One saved project with one armed mono track on Interface A, at 48 kHz / 256.
 struct Rig {
-    explicit Rig(const char* name)
+    explicit Rig(const char* name, double rate = 48000.0)
         : dir(juce::File::getSpecialLocation(juce::File::tempDirectory)
                   .getNonexistentChildFile(juce::String("vitadaw-c2-1-") + name, "", false)) {
         check(dir.createDirectory().wasOk(), "temporary directory");
-        check(Access::open(adapter, type), "Interface A is open and operational");
+        check(Access::open(adapter, type, rate), "Interface A is open and operational");
         check(send(commands::AddAudioTrack{"Take"}).status == commands::CommandStatus::accepted &&
                   send(commands::SaveProjectAs{path("project.vitadaw")}).status ==
                       commands::CommandStatus::accepted &&
@@ -595,9 +605,9 @@ void t5BufferChangeRejectedWhileCapturing() {
 constexpr std::uint64_t blockNs48 = 256ULL * 1000000000ULL / 48000ULL;
 constexpr std::uint64_t blockNs441 = 256ULL * 1000000000ULL / 44100ULL;
 
-// GREEN characterization: the late restart fails the take; nothing is
-// published. The retained media includes the frames captured inside the window
-// (documented contamination, not a fix).
+// The old GREEN characterization required capture throughout the rate window.
+// C2-4 now detects timing drift before the late restart; the incomplete
+// temporary is best effort, never a valid continuous published take.
 void cRateWindowThenRestartFailsTake() {
     Rig rig{"c-restart"};
     rig.beginTake();
@@ -606,16 +616,16 @@ void cRateWindowThenRestartFailsTake() {
     rig.tick();
     const auto beforeChange = rig.accepted();
     for (int index = 0; index < 100; ++index) { rig.render(&host); host += blockNs441; }
-    rig.tick(); // the timer runs inside the window and sees no divergence
-    check(Access::capture(rig.adapter).phase == audio::RecordingPhase::capturing,
-          "characterization: inside the window the take keeps capturing");
+    check(Access::capture(rig.adapter).phase == audio::RecordingPhase::failed &&
+              Access::capture(rig.adapter).failure == audio::RecordingFailure::timingDiscontinuity,
+          "rate-window drift fails the take before JUCE's late restart");
     const auto inWindow = rig.accepted() - beforeChange;
-    check(inWindow == 100 * blockFrames,
-          "characterization: every block delivered inside the window is accepted");
+    check(inWindow < 100 * blockFrames, "the detecting block and later blocks are not accepted");
+    rig.tick();
     rig.device().restart(44100.0); // JUCE's late restart
     rig.tick();
     checkFailedAndRetained(rig, beforeChange + inWindow,
-                           "Recording stopped because the audio device was lost",
+                           "Recording stopped because the audio input timing was discontinuous",
                            ".Recording 000001.1.part.wav", "Recording 000001.wav");
     observed(std::to_string(inWindow) +
              " frames captured at the new hardware rate are in the retained temporary, "
@@ -1006,7 +1016,10 @@ void m1ShortPauseIsLeftToContinuityChecks() {
     observed(std::string{"400 ms pause between two watchdog thresholds: phase "} +
              phaseName(rig.app.recordingPhase()) + ", published " +
              (std::filesystem::exists(rig.audio("Recording 000001.wav")) ? "yes" : "no") +
-             " (undetected splice: the H-1 window, for C2-4)");
+             " (C2-4 continuity evidence on callback resume)");
+    check(rig.app.recordingPhase() == audio::RecordingPhase::failed &&
+              !std::filesystem::exists(rig.audio("Recording 000001.wav")),
+          "a sub-watchdog gap is rejected by continuity validation on resume");
     check(rig.app.recordingError().find(stalledMessage) == std::string::npos,
           "the watchdog does not claim a sub-threshold pause");
 }
@@ -1372,6 +1385,320 @@ void redReconnectedInterfaceIsNotUsable() {
              "R-2", "a reconnected interface must allow a new take without restarting VitaDAW");
 }
 
+void r2OnlyOriginalRouteCanResume() {
+    Rig rig{"r2-route"};
+    rig.beginTake();
+    rig.renderBlocks(10);
+    rig.tick();
+    const auto accepted = rig.accepted();
+    rig.type->remove(interfaceA);
+    rig.tick();
+    rig.type->add("Other USB audio");
+    for (int i = 0; i < 10; ++i) rig.tick();
+    check(!rig.type->current, "neither a different device nor the default can be substituted");
+    rig.type->add(interfaceA);
+    rig.tick();
+    const auto active = rig.adapter.audioDeviceConfiguration();
+    check(active.configurationAvailable && active.effective.inputDeviceName == interfaceA &&
+              active.effective.outputDeviceName == interfaceA &&
+              active.effective.activeInputChannels == 1 && active.effective.activeOutputChannels == 2 &&
+              active.effective.bufferSize == blockFrames && active.effective.sampleRate == 48000,
+          "only the original route reopens with certified channel masks and format");
+    rig.renderBlocks(3);
+    rig.tick();
+    checkFailedAndRetained(rig, accepted, "Recording stopped because the audio device was lost",
+                           ".Recording 000001.1.part.wav", "Recording 000001.wav");
+    checkNewTakePublishes(rig, "Recording 000002.wav", 9);
+    check(isTakePrefix(readMonoWav(rig.audio(".Recording 000001.1.part.wav")), accepted),
+          "the retained first take is untouched after a new successful take");
+}
+
+void r2RejectsSilentFormatSubstitution() {
+    Rig rig{"r2-format"};
+    rig.beginTake();
+    rig.renderBlocks(5);
+    rig.type->remove(interfaceA);
+    rig.tick();
+    rig.type->forcedBuffer = 512;
+    rig.type->add(interfaceA);
+    rig.tick();
+    check(!rig.type->current && rig.adapter.audioDeviceConfiguration().canRetry &&
+              !Access::callbackRegistered(rig.adapter), "format substitution fails with callback detached");
+    const auto count = rig.type->creations;
+    rig.type->forcedBuffer = 0;
+    for (int i = 0; i < 20; ++i) rig.tick();
+    check(rig.type->creations == count, "no retry storm while the same device remains present");
+    audio::AudioDeviceConfiguration retry;
+    retry.retryDisconnectedRoute = true;
+    check(rig.send(commands::ApplyAudioDeviceConfiguration{retry}).status ==
+              commands::CommandStatus::accepted && rig.type->current,
+          "an explicit retry works once the original format is available");
+    check(rig.send(commands::ApplyAudioDeviceConfiguration{retry}).status ==
+              commands::CommandStatus::rejected, "stale retry cannot change a healthy configuration");
+    checkNewTakePublishes(rig, "Recording 000002.wav", 6);
+}
+
+// ===========================================================================
+void armDual(Rig& rig) {
+    check(rig.send(commands::AddAudioTrack{"Input 2"}).status == commands::CommandStatus::accepted &&
+          rig.send(commands::SetTrackRecordArmed{{2}, true, true}).status == commands::CommandStatus::accepted &&
+          rig.app.armedTrack() == tracks::TrackId{1} && rig.app.secondArmedTrack() == tracks::TrackId{2},
+          "explicit secondary arm keeps primary and assigns input 2");
+}
+
+void recordDual(Rig& rig, bool lateCollision = false) {
+    rig.beginTake();
+    if (lateCollision) {
+        check(rig.dir.getChildFile("project Audio/Recording 000001 Input 2.wav").appendText("untouched"),
+              "a file appears after Record and before Stop");
+    }
+    check(rig.adapter.audioDeviceConfiguration().effective.activeInputChannels == 2,
+          "both physical inputs requested");
+    check(rig.send(commands::SetTrackRecordArmed{{2}, false, true}).status ==
+          commands::CommandStatus::rejected, "recording locks the pair");
+    std::array<float, blockFrames> left{}, right{};
+    for (int block = 0; block < 40; ++block) {
+        for (int frame = 0; frame < blockFrames; ++frame) {
+            left[frame] = pattern(block * blockFrames + frame);
+            right[frame] = -left[frame] * 0.5F;
+        }
+        rig.device().render(left.data(), blockFrames, nullptr, right.data());
+        if (block % 5 == 0) rig.tick();
+    }
+    rig.stopTake();
+}
+
+// Default 120 bpm, 15360 ticks/quarter. At 48 kHz the two non-integral
+// boundaries are 1601.5625 and 3201.5625. Only whole samples in [in, out)
+// are played. The original captured file must still have its pre/post-roll.
+void applyPunchRange(Rig& rig) {
+    check(rig.send(commands::SetLoopRangeMusical{{1025}, {2049}}).status ==
+          commands::CommandStatus::accepted && !rig.app.loopEnabled(), "set locators with Loop off");
+}
+
+void punchRegionAndReadback() {
+    Rig rig{"punch"};
+    applyPunchRange(rig);
+    check(rig.send(commands::Record{true}).status == commands::CommandStatus::accepted,
+          "punch take started");
+    rig.renderBlocks(20);
+    rig.stopTake();
+    const auto& project = rig.app.project();
+    check(rig.app.recordingPhase() == audio::RecordingPhase::complete &&
+          project.tracks()[0].clips.size() == 1, "full punch range captured");
+    const auto clip = project.tracks()[0].clips[0];
+    check(clip.projectStart.value == 1602 && clip.duration.value == 1600 &&
+          clip.sourceOffset.value == 1602 &&
+          isTakePrefix(readMonoWav(rig.audio("Recording 000001.wav")), 20 * blockFrames),
+          "locator boundaries are exact, while pre-roll and post-roll survive in the source");
+    const auto rendered = rig.app.renderOffline({{0}, {4000}, timeline::SampleRate{48000.0}, 2, 128});
+    check(rendered.success() && rendered.channels.size() == 2 && rendered.channels[0].size() == 4000,
+          "punch project renders offline");
+    for (const auto& channel : rendered.channels)
+        for (std::size_t i = 0; i < channel.size(); ++i)
+            check((channel[i] != 0.0F) == (i >= 1602 && i < 3202), "only punch samples are audible");
+    check(rig.send(commands::Undo{}).status == commands::CommandStatus::accepted &&
+          project.sources().empty() && rig.send(commands::Redo{}).status == commands::CommandStatus::accepted &&
+          project.tracks()[0].clips[0] == clip, "history restores the trimmed clip, not the entire WAV");
+    check(rig.send(commands::SaveProject{}).status == commands::CommandStatus::accepted &&
+          rig.send(commands::LoadProject{rig.path("project.vitadaw")}).status ==
+          commands::CommandStatus::accepted && project.tracks()[0].clips[0] == clip,
+          "punch trim survives save, close and reopen");
+    check(rig.app.recordingPhase()==audio::RecordingPhase::idle && rig.app.recordingError().empty(),
+          "a replacement session does not report the previous punch result");
+    check(rig.send(commands::SetTrackRecordArmed{{1}, true}).status == commands::CommandStatus::accepted &&
+          rig.send(commands::Record{true}).status == commands::CommandStatus::rejected &&
+          project.tracks()[0].clips.size() == 1, "punch cannot overwrite an existing clip");
+}
+
+void punchAdmissionAndShortTake() {
+    Rig rig{"punch-short"};
+    check(rig.send(commands::Record{true}).status == commands::CommandStatus::rejected &&
+          !Access::writerOpen(rig.adapter), "punch requires locators, no file opened");
+    applyPunchRange(rig);
+    check(rig.send(commands::SetLoopEnabled{true}).status == commands::CommandStatus::accepted,
+          "loop enable queued");
+    check(rig.send(commands::Record{true}).status == commands::CommandStatus::rejected &&
+          rig.send(commands::Record{}).status == commands::CommandStatus::rejected &&
+          !Access::writerOpen(rig.adapter), "queued loop blocks punch and ordinary recording");
+    rig.render();
+    rig.tick();
+    check(rig.app.loopEnabled() &&
+          rig.send(commands::Record{true}).status == commands::CommandStatus::rejected &&
+          rig.send(commands::SetLoopEnabled{false}).status == commands::CommandStatus::accepted,
+          "looped recording stays forbidden");
+    rig.render();
+    rig.tick();
+    rig.offered = 0;
+    check(rig.send(commands::Record{true}).status == commands::CommandStatus::accepted,
+          "punch starts before locator");
+    rig.renderBlocks(8);
+    rig.stopTake();
+    check(rig.app.recordingPhase() == audio::RecordingPhase::failed &&
+          rig.app.project().sources().empty() && !Access::writerOpen(rig.adapter) &&
+          isTakePrefix(readMonoWav(rig.audio("Recording 000001.wav")), 8 * blockFrames),
+          "a short take cannot masquerade as complete, its WAV remains intact");
+    checkNewTakePublishes(rig, "Recording 000002.wav", 9);
+    check(rig.app.project().tracks()[0].clips[0].duration.value == 9 * blockFrames,
+          "ordinary Record cannot inherit punch mode after a short take");
+}
+
+void punchDualCrossRate() {
+    Rig rig{"punch-dual", 44100};
+    armDual(rig);
+    applyPunchRange(rig);
+    check(rig.send(commands::SetRecordingOffset{-20}).status == commands::CommandStatus::accepted &&
+          rig.send(commands::Record{true}).status == commands::CommandStatus::accepted &&
+          rig.adapter.audioDeviceConfiguration().effective.sampleRate == 44100,
+          "a two-input punch starts at a different source rate");
+    rig.renderBlocks(24);
+    rig.stopTake();
+    check(rig.app.project().sources().size() == 2 && rig.app.recordingPhase() == audio::RecordingPhase::complete,
+          "paired punch commits both channels");
+    for (const auto& track : rig.app.project().tracks()) {
+        const auto& clip = track.clips[0];
+        check(clip.projectStart.value == 1602 && clip.duration.value == 1600 &&
+              std::abs(clip.sourceOffset.value - 1622.0 * 44100.0 / 48000.0) < 1e-8,
+              "punch converts the compensated head into source frames without moving the project range");
+    }
+}
+
+void dualRecordingPublishesIndependently() {
+    {
+        Rig repeated{"dual-retake"};
+        armDual(repeated);
+        for (int take = 0; take < 3; ++take) {
+            recordDual(repeated);
+            check(repeated.app.project().sources().size() == 2 &&
+                  repeated.send(commands::Undo{}).status == commands::CommandStatus::accepted &&
+                  repeated.app.project().sources().empty() && repeated.app.waveformCache().size() == 0 &&
+                  repeated.app.waveformCache().approximateBytes() == 0 &&
+                  repeated.adapter.preparedAudioBytes() == 0, "retakes release both PCM and waveform budgets");
+        }
+    }
+
+    Rig rig{"dual"};
+    armDual(rig);
+    const auto history = rig.app.history().size();
+    const auto existing = rig.dir.getChildFile("project Audio/Recording 000001 Input 1.wav");
+    check(existing.getParentDirectory().createDirectory().wasOk() && existing.appendText("untouched"),
+          "pre-existing mono sibling");
+#if !defined(_WIN32)
+    const auto dangling = rig.audio("Recording 000002 Input 2.wav");
+    std::filesystem::create_symlink("missing-file.wav", dangling);
+    constexpr auto next = "Recording 000003";
+#else
+    constexpr auto next = "Recording 000002";
+#endif
+    recordDual(rig);
+    check(existing.loadFileAsString() == "untouched", "existing mono file was preserved");
+    const auto& project = rig.app.project();
+    check(rig.app.recordingPhase() == audio::RecordingPhase::complete &&
+          project.sources().size() == 2 && project.tracks()[0].clips.size() == 1 &&
+          project.tracks()[1].clips.size() == 1 && rig.app.history().size() == history + 1,
+          "one history operation inserts two recorded regions");
+    const auto first = project.tracks()[0].clips[0];
+    const auto second = project.tracks()[1].clips[0];
+    check(first.projectStart == second.projectStart && first.duration == second.duration &&
+          first.source != second.source && first.id != second.id, "distinct sources share exact placement");
+    const auto path1 = project.findSource(first.source)->media.originalPath;
+    const auto path2 = project.findSource(second.source)->media.originalPath;
+    const auto left = readMonoWav(path1);
+    const auto right = readMonoWav(path2);
+    check(path1.filename() == std::string(next) + " Input 1.wav" &&
+          path2.filename() == std::string(next) + " Input 2.wav", "reservation skips existing entries");
+    check(path1 != path2 && isTakePrefix(left, 40 * blockFrames) && left.size() == right.size(),
+          "first track and frame counts match input, including drain boundaries");
+    for (std::size_t i = 0; i < right.size(); ++i)
+        check(right[i] == -0.5F * left[i], "second track contains only the second input");
+    check(rig.send(commands::Undo{}).status == commands::CommandStatus::accepted &&
+          project.sources().empty() && project.tracks()[0].clips.empty() &&
+          project.tracks()[1].clips.empty(), "one undo removes the pair");
+    check(rig.app.waveformCache().size() == 0 && rig.app.waveformCache().approximateBytes() == 0,
+          "undo releases both recorded waveforms and their cache budget");
+    const auto alternate = rig.audio("right.wav");
+    std::filesystem::rename(path2, alternate);
+    check(rig.send(commands::Redo{}).status == commands::CommandStatus::rejected &&
+          project.sources().empty() && rig.app.history().canRedo(),
+          "one missing source prevents a partial redo");
+    std::filesystem::copy_file(path1, path2);
+    check(std::filesystem::file_size(path2) == std::filesystem::file_size(alternate) &&
+          rig.send(commands::Redo{}).status == commands::CommandStatus::rejected &&
+          project.sources().empty() && rig.app.history().canRedo() &&
+          rig.app.waveformCache().size() == 0 && rig.adapter.preparedAudioBytes() == 0,
+          "equal length and format cannot mask different second-channel audio");
+    std::filesystem::rename(path2, rig.audio("wrong-content.wav"));
+    std::filesystem::rename(alternate, path2);
+    check(rig.send(commands::Redo{}).status == commands::CommandStatus::accepted &&
+          project.sources().size() == 2 && project.tracks()[0].clips[0] == first &&
+          project.tracks()[1].clips[0] == second, "redo verifies and restores both sources");
+    check(rig.send(commands::SaveProject{}).status == commands::CommandStatus::accepted &&
+          rig.send(commands::LoadProject{rig.path("project.vitadaw")}).status ==
+              commands::CommandStatus::accepted && project.sources().size() == 2 &&
+          project.tracks()[0].clips[0] == first && project.tracks()[1].clips[0] == second &&
+          !rig.app.armedTrack() && !rig.app.secondArmedTrack(), "both clips persist, neither arm persists");
+}
+
+void dualRecordingRejectsCollision() {
+#if !defined(_WIN32)
+    {
+        Rig late{"dual-late-symlink"};
+        armDual(late);
+        late.beginTake();
+        late.renderBlocks(10);
+        late.tick();
+        const auto sibling = late.audio("Recording 000001 Input 2.wav");
+        const auto original = late.audio("Recording 000001.wav");
+        std::filesystem::create_symlink("missing.wav", sibling);
+        late.stopTake();
+        check(late.app.project().sources().empty() && std::filesystem::is_symlink(sibling) &&
+              !std::filesystem::exists(late.audio("Recording 000001 Input 1.wav")),
+              "a late dangling symlink prevents publication of either mono sibling");
+        std::array<std::filesystem::path, 1> roots{original.parent_path()};
+        const auto inventory = platform::files::scanRecoveryInventory(roots);
+        check(std::any_of(inventory.candidates.begin(), inventory.candidates.end(),
+                  [&](const auto& c) {
+                      return c.path == original && c.classification ==
+                             audio::RecoveryCandidateClass::recognizedPotentiallyRecoverable;
+                  }), "the retained stereo safety copy must be discoverable");
+        check(late.send(commands::AddAudioTrack{"Recover", media::AudioChannelLayout::stereo}).status ==
+                  commands::CommandStatus::accepted &&
+              late.app.recoverRecording(original, tracks::TrackId{3}).status == commands::CommandStatus::accepted &&
+              late.app.project().sources().size() == 1, "manual stereo recovery after collision");
+    }
+#endif
+
+    Rig rig{"dual-collision"};
+    armDual(rig);
+    const auto existing = rig.dir.getChildFile("project Audio/Recording 000001 Input 2.wav");
+    recordDual(rig, true);
+    check(rig.app.recordingPhase() == audio::RecordingPhase::failed &&
+          rig.app.project().sources().empty() && existing.loadFileAsString() == "untouched" &&
+          std::filesystem::exists(rig.audio("Recording 000001.wav")),
+          "name collision retains the original recording and inserts neither track");
+}
+
+void dualRecordingAdmission() {
+    Rig rig{"dual-admission"};
+    armDual(rig);
+    check(rig.send(commands::SetTrackRecordArmed{{1}, true, true}).status ==
+          commands::CommandStatus::rejected && rig.app.secondArmedTrack() == tracks::TrackId{2},
+          "same track cannot occupy both inputs");
+    check(rig.send(commands::AddAudioTrack{"Stereo", media::AudioChannelLayout::stereo}).status ==
+          commands::CommandStatus::accepted &&
+          rig.send(commands::SetTrackRecordArmed{{3}, true, true}).status ==
+          commands::CommandStatus::rejected && rig.app.secondArmedTrack() == tracks::TrackId{2},
+          "stereo target cannot replace the second mono track");
+    check(rig.send(commands::DeleteAudioTrack{{2}}).status == commands::CommandStatus::accepted &&
+          rig.app.armedTrack() == tracks::TrackId{1} && !rig.app.secondArmedTrack(),
+          "deleting a secondary arm leaves only the first");
+    check(rig.send(commands::Undo{}).status == commands::CommandStatus::accepted &&
+          rig.send(commands::SetTrackRecordArmed{{2}, true, true}).status ==
+              commands::CommandStatus::accepted &&
+          rig.send(commands::DeleteAudioTrack{{1}}).status == commands::CommandStatus::accepted &&
+          !rig.app.armedTrack() && !rig.app.secondArmedTrack(), "deleting primary clears both arms");
+}
+
 // ===========================================================================
 // G - terminal concurrency (T-7, T-8)
 // ===========================================================================
@@ -1516,6 +1843,14 @@ int main(int argc, char** argv) {
         {"m1b_device_resumes_after_prepared_failure", m1bDeviceResumesAfterPreparedFailure},
         {"stop_before_first_callback_leaves_nothing", stopBeforeFirstCallbackLeavesNothing},
         {"cycles_of_failure_and_recovery", cyclesOfFailureAndRecovery},
+        {"punch_region_and_readback", punchRegionAndReadback},
+        {"punch_admission_and_short_take", punchAdmissionAndShortTake},
+        {"punch_dual_cross_rate", punchDualCrossRate},
+        {"dual_mono_recording", dualRecordingPublishesIndependently},
+        {"dual_mono_collision", dualRecordingRejectsCollision},
+        {"dual_mono_admission", dualRecordingAdmission},
+        {"r2_only_original_route", r2OnlyOriginalRouteCanResume},
+        {"r2_format_and_retry", r2RejectsSilentFormatSubstitution},
         {"red_r2_reconnected_interface_unusable", redReconnectedInterfaceIsNotUsable},
     };
     if (argc != 2 || cases.find(argv[1]) == cases.end()) {

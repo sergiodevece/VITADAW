@@ -53,7 +53,7 @@ TimelineSnapshot makeTimelineSnapshot(const project::ProjectState& project,
             lane.clips.push_back({clip.id, clip.source, clip.projectStart,
                                   clip.duration, clip.sourceOffset,
                                   ratio,
-                                  clipLabel(project, clip.source)});
+                                  clipLabel(project, clip.source), clip.envelope});
         }
         result.tracks.push_back(std::move(lane));
     }

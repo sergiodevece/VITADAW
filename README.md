@@ -8,15 +8,15 @@ VitaDAW permite grabar una toma, editarla sin modificar el WAV original y mezcla
 
 ## Estado del proyecto
 
-**15 de diciembre de 2026.** Al clonar `main` se obtiene el código de **VitaDAW 0.8.3 en desarrollo**. Los dos prototipos MONOLITH se prueban por separado en Mac con Apple Silicon. Sus fuentes y ejecutables permanecen fuera de este repositorio.
+**15 de diciembre de 2026.** Al clonar `main` se obtienen las fuentes experimentales de **VitaDAW 0.8.4 · MONOLITH I**. No se distribuye un binario ni se declara una versión estable. Studio 0.9.0 sigue siendo un prototipo privado.
 
 | Versión | Disponibilidad | Qué se ha probado |
 | --- | --- | --- |
-| **0.8.3 · Recording Reliability** | Código público en `main` | 98/98 pruebas de regresión superadas y tres fallos conocidos documentados. |
-| **0.8.4 · MONOLITH I** | Prototipo privado | 119/119 pruebas automatizadas superadas. Prueba manual completada (10/10 pasos). |
+| **0.8.3 · Recording Reliability** | Hito público anterior | 98/98 pruebas de regresión superadas y tres fallos conocidos documentados. |
+| **0.8.4 · MONOLITH I** | Fuentes experimentales en `main` | 119/119 pruebas en la reproducción limpia arm64. La prueba manual de 10 pasos corresponde al prototipo original. |
 | **VitaDAW Studio 0.9.0 · MONOLITH II** | Prototipo privado | 126/126 pruebas automatizadas superadas. También se simularon 30 minutos de captura dual. La prueba equivalente con una interfaz física sigue pendiente. |
 
-Cada cifra corresponde a la batería de su versión. La última etiqueta pública es [0.8.2 · Media & Recovery Foundation](https://github.com/sergiodevece/VITADAW/tree/v0.8.2-media-recovery-foundation). [CMake](CMakeLists.txt) todavía identifica la aplicación como 0.8.2 mientras continúa el desarrollo de 0.8.3.
+Cada cifra corresponde a la batería de su versión. La última etiqueta pública es [0.8.2 · Media & Recovery Foundation](https://github.com/sergiodevece/VITADAW/tree/v0.8.2-media-recovery-foundation). [CMake](CMakeLists.txt) identifica esta compilación como 0.8.4; no hay una etiqueta nueva.
 
 ## Novedades en la rama pública
 
@@ -29,7 +29,7 @@ Cada cifra corresponde a la batería de su versión. La última etiqueta públic
 
 **VitaDAW Studio 0.9.0 · MONOLITH II** añade automatización de volumen y panorama. El editor permite escuchar MIDI y convertirlo en audio para reproducirlo desde el transporte. Se puede escuchar un efecto VST3 después del máster sin imprimirlo en la toma ni en la exportación. Los inserts VST3 en tiempo real por pista y el alojamiento de Audio Units siguen pendientes.
 
-Las instrucciones y los resultados de validación que siguen corresponden a la rama pública.
+Los resultados de 0.8.3 que siguen se conservan como referencia histórica.
 
 ## Qué es VitaDAW
 
@@ -75,7 +75,7 @@ conservan las pruebas, limitaciones y resultados técnicos.
 
 </details>
 
-## Estado actual — 0.8.3
+## Hito anterior — 0.8.3
 
 0.8.3 se dedica a que grabar sea fiable: que una toma no se pierda, no se
 corrompa en silencio y no deje la aplicación bloqueada cuando el dispositivo
@@ -109,10 +109,9 @@ Lo que ya está reforzado:
   reiniciar VitaDAW;
 - **instrumentación y tests de integridad** del camino de grabación.
 
-Siguen abiertos tres defectos conocidos (ver [Validación](#validación)) y la
-fase 0.8.3 continúa.
+En el hito 0.8.3 quedaban tres defectos conocidos (ver [Validación](#validación)).
 
-## Capacidades implementadas
+## Capacidades del hito 0.8.3
 
 - Ventana nativa y gestión observable del dispositivo de audio.
 - Proyecto con número variable de pistas de audio mono o estéreo, modelo
@@ -132,9 +131,9 @@ fase 0.8.3 continúa.
 
 ## Visión (todavía no implementada)
 
-Estas funciones siguen pendientes en el código público.
+Estas funciones siguen fuera del alcance acreditado de 0.8.4.
 
-- alojamiento de plugins AU/VST e integración de VitaPlug;
+- alojamiento de AU e inserción de VST3 externos en tiempo real por pista (0.8.4 incluye G80 y LAB-T nativos y un auxiliar VST3 offline);
 - routing más flexible;
 - MIDI avanzado;
 - control por voz.
@@ -151,8 +150,7 @@ Resultados de CTest en 0.8.3-C2, confirmados tras las correcciones de [doble Sto
 | Tests históricos anteriores a 0.8.3-C | 60/60 PASS |
 | ASan + UBSan, TSan `-O0` y TSan `-O1` | sin avisos en las últimas baterías documentadas |
 
-Los tres RED describen contratos que VitaDAW todavía **no** cumple. Se
-mantienen visibles hasta corregirlos:
+Los tres RED describían contratos que la revisión histórica 0.8.3 no cumplía. No son un resultado de la batería de 0.8.4:
 
 - **H-1:** una discontinuidad temporal del dispositivo no se detecta.
 - **H-2:** un cambio externo de sample rate durante la grabación puede acabar
@@ -729,22 +727,12 @@ Desde la raíz del repositorio, utiliza CMake 3.24 o posterior, un compilador co
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build --output-on-failure -LE characterization-red
+ctest --test-dir build --output-on-failure
 ```
 
-La línea base protegida es la de arriba: debe pasar al 100 %. Las pruebas con la
-etiqueta `characterization-red` son contratos de VitaDAW 0.8.3 que todavía no se
-cumplen (H-1, H-2, R-2). Fallan a propósito con `CONTRACT VIOLATED` y código 3
-hasta que se corrijan, y se ejecutan de forma explícita:
+En 0.8.4 se ejecuta CTest sin filtros. La etiqueta `characterization-red` identifica tres casos históricos que también se ejecutan; en la reproducción limpia Release arm64 pasaron los 119 casos, incluidos esos tres. Eso no sustituye pruebas con hardware.
 
-```sh
-ctest --test-dir build --output-on-failure -L characterization-red
-```
-
-Un `ctest` sin filtro ejecuta ambas y termina con esos tres fallos esperados.
-
-La primera configuración descarga JUCE 9.0.2 si no está instalado. Para
-compilar únicamente el núcleo y sus tests, sin JUCE:
+La configuración usa nlohmann/json 3.12.0 (MIT) y JUCE 9.0.2 para la aplicación. JUCE no se incluye aquí: consulta [sus condiciones](https://juce.com/legal/juce-9-licence/) y obtén la dependencia por separado conforme a la vía aplicable. La configuración por defecto intenta descargar las dependencias si no se indican copias locales. Para compilar solo el núcleo y sus tests, sin JUCE:
 
 ```sh
 cmake -S . -B build-core -DVITADAW_BUILD_APP=OFF
@@ -760,8 +748,7 @@ En macOS, abre la aplicación de la compilación Debug.
 open build/vitadaw_app_artefacts/Debug/VitaDAW.app
 ```
 
-En Windows y Linux, ejecuta `VitaDAW` desde el directorio de artefactos que
-muestre CMake al terminar el build.
+La comprobación de esta revisión se limita a macOS arm64; no acredita compilación o ejecución en Windows o Linux.
 
 <details>
 <summary>Detalles de ejecución, transporte, mezclador y procesamiento de audio</summary>

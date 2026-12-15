@@ -41,6 +41,7 @@ struct PreparedClipView {
     double projectLength{};
     exact::SourceMapping exactSource;
     std::int64_t exactStart{};
+    clips::Envelope envelope{};
 
     [[nodiscard]] bool isValid() const noexcept {
         return id.isValid() && std::isfinite(projectStart) &&

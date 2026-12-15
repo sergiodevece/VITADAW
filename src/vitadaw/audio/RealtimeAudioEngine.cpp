@@ -690,12 +690,27 @@ void RealtimeAudioEngine::processBlock(AudioBlockView output,
 
 void RealtimeAudioEngine::processBlock(ConstAudioBlockView input,
                                        AudioBlockView output,
-                                       timeline::SampleRate deviceSampleRate) noexcept {
+                                       timeline::SampleRate deviceSampleRate,
+                                       std::optional<std::uint64_t> hostTimeNs) noexcept {
     if (deviceSampleRate.isValid()) {
         // Entry into the real callback (or its faithful offline equivalent) is
         // direct evidence that an initialising device has an active consumer.
         deviceConsumerStarted();
     }
+
+    // Validate a take already capturing BEFORE a queued Stop can publish
+    // complete. Never use snapshot() here: metadata belongs to control (C2-2b).
+    const auto sessionAtEntry = capture_.capturingSession();
+    const auto validateTiming = [&](RecordingSessionId session) noexcept {
+        if (capture_.capturingSampleRate() != deviceSampleRate) {
+            static_cast<void>(capture_.failSession(session, RecordingFailure::sampleRateChanged));
+        } else if (!recordingContinuity_.observe(session, deviceSampleRate,
+                                                 input.frameCount, hostTimeNs)) {
+            static_cast<void>(capture_.failSession(session, RecordingFailure::timingDiscontinuity));
+        }
+    };
+    if (sessionAtEntry != 0 && deviceSampleRate.isValid()) validateTiming(sessionAtEntry);
+    else if (sessionAtEntry == 0) recordingContinuity_.reset();
 
     consumeInputMonitoringLifecycleRequests();
     consumeCommands();
@@ -712,15 +727,11 @@ void RealtimeAudioEngine::processBlock(ConstAudioBlockView input,
     }
     consumeMonitorGain(deviceSampleRate);
 
-    // Lock-free reads; the callback never takes a capture snapshot, whose
-    // request metadata belongs to the control thread (0.8.3-C2-2b, C-1). The
-    // rate failure names the session observed capturing.
+    // A beginRecord consumed in this callback seeds its own timing evidence.
+    // Existing takes were checked above, including the callback consuming Stop.
     const auto capturing = capture_.capturingSession();
-    if (capturing != 0 && capture_.capturingSampleRate() != deviceSampleRate) {
-        static_cast<void>(capture_.failSession(capturing, RecordingFailure::sampleRateChanged));
-    } else {
-        capture_.capture(input);
-    }
+    if (capturing != 0 && capturing != sessionAtEntry) validateTiming(capturing);
+    capture_.capture(input);
     // Input metering observes the same raw callback samples as Capture, before
     // Monitor Gain, staging or any output mutation can affect interpretation.
     measureInputPeak(input);
@@ -967,7 +978,9 @@ void RealtimeAudioEngine::processSubBlock(
                     processed.left[frame],
                     processed.channelCount == 1 ? processed.left[frame]
                                                 : processed.right[frame]};
-                const auto mix = trackMix_[step.index].next();
+                auto mix = trackMix_[step.index].next();
+                if (route.automation.reciprocalEnd > 0.0)
+                    mix = route.automation.apply(mix, positions[frame].approximate());
                 const auto preTap = makeTrackPreFaderPrePanTap(
                     rendered, static_cast<std::uint32_t>(processed.channelCount));
                 const auto postTap = makeTrackPostFaderPostPanTap(

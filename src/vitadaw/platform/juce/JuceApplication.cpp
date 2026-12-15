@@ -7,6 +7,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <exception>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -62,7 +63,7 @@ public:
     }
 
     [[nodiscard]] const juce::String getApplicationVersion() override {
-        return "0.7.2";
+        return VITADAW_VERSION;
     }
 
     [[nodiscard]] bool moreThanOneInstanceAllowed() override {
@@ -70,7 +71,13 @@ public:
     }
 
     void initialise(const juce::String& commandLine) override {
-        static_cast<void>(commandLine);
+        juce::ignoreUnused(commandLine);
+        if (!juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
+            logLifecycle("No primary display. Launch from a graphical desktop session.");
+            setApplicationReturnValue(2);
+            quit();
+            return;
+        }
 
         phase_ = StartupPhase::creatingAudioAdapter;
         logLifecycle("startup begun");
@@ -157,7 +164,8 @@ public:
     }
 
     void systemRequestedQuit() override {
-        quit();
+        if (mainWindow_) mainWindow_->closeButtonPressed();
+        else quit();
     }
 
 private:
@@ -183,4 +191,33 @@ private:
 
 } // namespace vitadaw::platform::juce_adapter
 
+#if JUCE_MAC
+// A graphical NSApplication registers with WindowServer before JUCE calls
+// initialise(). The diagnostic instead renders real components off screen,
+// without opening audio devices or reading the user's project directory.
+JUCE_CREATE_APPLICATION_DEFINE(vitadaw::platform::juce_adapter::VitaDawJuceApplication)
+int main(int argc, char** argv) {
+    if (argc==2 && std::string_view(argv[1])=="--check-ui") {
+        using namespace vitadaw;
+        try {
+            juce::ScopedJuceInitialiser_GUI gui;
+            platform::juce_adapter::JuceAudioDeviceAdapter device;
+            application::DawApplication app{device,timeline::SampleRate{48000}};
+            commands::CommandDispatcher dispatcher{app};
+            const auto directory=juce::File::getSpecialLocation(juce::File::tempDirectory)
+                .getChildFile("VitaDAW-views-"+juce::Uuid{}.toString());
+            const bool ok=directory.createDirectory().wasOk() &&
+                platform::juce_adapter::checkDesktopViews(dispatcher,app,directory);
+            std::cerr << (ok ? "PASS" : "FAIL") << " desktop views " << directory.getFullPathName() << std::endl;
+            return ok ? 0 : 3;
+        } catch (const std::exception& e) {
+            std::cerr << "Desktop check failed: " << e.what() << std::endl;
+            return 3;
+        }
+    }
+    juce::JUCEApplicationBase::createInstance = &juce_CreateApplication;
+    return juce::JUCEApplicationBase::main(argc, const_cast<const char**>(argv));
+}
+#else
 START_JUCE_APPLICATION(vitadaw::platform::juce_adapter::VitaDawJuceApplication)
+#endif

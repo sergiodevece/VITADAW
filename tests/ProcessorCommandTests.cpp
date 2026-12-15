@@ -2,6 +2,10 @@
 #include "vitadaw/commands/CommandDispatcher.h"
 #include "vitadaw/processors/GainProcessor.h"
 
+#if defined(VITADAW_AUDIO_PRO_UI_SMOKE)
+#include "vitadaw/platform/juce/InsertWindow.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -179,9 +183,79 @@ bool accepted(const commands::CommandResult& result) {
     return result.status == commands::CommandStatus::accepted;
 }
 
+#if defined(VITADAW_AUDIO_PRO_UI_SMOKE)
+void insertPanelSmoke() {
+    juce::ScopedJuceInitialiser_GUI gui;
+    FakeControl engine;
+    application::DawApplication app{engine, timeline::SampleRate{48000.0}};
+    commands::CommandDispatcher dispatcher{app};
+    platform::juce_adapter::InsertPanel rack{dispatcher, app, processors::MasterTarget{}};
+    const auto button = [&](const juce::String& name) -> juce::Button* {
+        for (auto* child : rack.getChildren()) {
+            auto* b = dynamic_cast<juce::Button*>(child);
+            if (b && b->getButtonText() == name && b->isVisible()) return b;
+        }
+        std::cerr << "Missing button " << name << '\n';
+        std::exit(EXIT_FAILURE);
+    };
+    const auto edit = [&](const juce::String& name, double value) {
+        for (auto* child : rack.getChildren()) {
+            auto* slider = dynamic_cast<juce::Slider*>(child);
+            if (slider && slider->getName() == name && slider->isVisible()) {
+                slider->setValue(value, juce::sendNotificationSync);
+                return;
+            }
+        }
+        std::cerr << "Missing slider " << name << '\n';
+        std::exit(EXIT_FAILURE);
+    };
+    button("+ G80")->onClick();
+    edit("Bass", 6.5);
+    button("+ LAB-T")->onClick();
+    edit("Attack", 60.0);
+    edit("Drive", 5.5);
+    const auto& p = app.project();
+    check(p.masterInserts().processors.size() == 2, "two inserts");
+    check(p.findProcessor({1})->parameters[1].value == 6.5f, "G80 Bass changed");
+    check(p.findProcessor({2})->parameters[0].value == 60.f &&
+          p.findProcessor({2})->parameters[5].value == 5.5f, "LAB-T changed");
+    engine.acceptLightweight = false;
+    edit("Drive", 13.0);
+    check(p.findProcessor({2})->parameters[5].value == 5.5f, "queue rejection rolls back UI edit");
+    engine.acceptLightweight = true;
+    button("Bypass")->setToggleState(true, juce::dontSendNotification);
+    button("Bypass")->onClick();
+    check(p.findProcessor({2})->bypassed, "bypass");
+    button("Up")->onClick();
+    check(p.masterInserts().processors[0].id.value == 2, "moved");
+    check(rack.createComponentSnapshot(rack.getLocalBounds()).isValid(), "render rack");
+    button("Remove")->onClick();
+    check(p.findProcessor({2}), "confirm pending");
+    button("Confirm")->onClick();
+    check(!p.findProcessor({2}), "removed");
+    button("+ Gain")->onClick();
+    edit("Gain", -3.0);
+    check(p.findProcessor({3})->parameters[0].value == -3.f, "Gain");
+    button("1   G80")->onClick();
+    edit("Bass", 4.0);
+    check(p.findProcessor({1})->parameters[1].value == 4.f, "selected chain slot");
+    check(accepted(dispatcher.dispatch(commands::AddAudioTrack{"Undo guard"})) && app.canUndo(),
+          "seed undo history while the rack is open");
+    edit("Bass", 5.0);
+    check(app.canUndo() && p.findProcessor({1})->parameters[1].value == 4.f, "protect Undo");
+    button("Allow next insert edit to clear Undo and Redo")->onClick();
+    edit("Bass", 5.0);
+    check(!app.canUndo() && p.findProcessor({1})->parameters[1].value == 5.f, "explicit barrier");
+    std::cout << "Insert panel controls passed\n";
+}
+#endif
+
 } // namespace
 
 int main() {
+#if defined(VITADAW_AUDIO_PRO_UI_SMOKE)
+    insertPanelSmoke();
+#endif
     FakeControl engine;
     application::DawApplication application{
         engine, timeline::SampleRate{48000.0}};
@@ -295,6 +369,24 @@ int main() {
               !accepted(dispatcher.dispatch(commands::SetProcessorBypass{
                   {999}, true})),
           "unknown targets and processor identities must be rejected coherently");
+
+    check(accepted(dispatcher.dispatch(commands::AddProcessor{track, {"vitalab.g80.v1"}})) &&
+          accepted(dispatcher.dispatch(commands::AddProcessor{bus, {"vitalab.lab-t.v1"}})),
+          "Audio Pro processors prepare through the same command path");
+    const auto g80 = application.project().findTrack(track)->inserts.processors.back().id;
+    const auto labT = application.project().findBus(bus)->inserts.processors.back().id;
+    const int count = engine.parameterCalls;
+    check(!accepted(dispatcher.dispatch(commands::SetProcessorParameter{g80, {2}, 12.5F})) &&
+          !accepted(dispatcher.dispatch(commands::SetProcessorParameter{labT, {10}, 0.3F})) &&
+          !accepted(dispatcher.dispatch(commands::SetProcessorParameter{labT, {11}, 0.0F})) &&
+          engine.parameterCalls == count, "invalid suite edits cannot reach the engine");
+    check(accepted(dispatcher.dispatch(commands::Play{})) &&
+          accepted(dispatcher.dispatch(commands::SetProcessorParameter{g80, {1}, -6.0F})) &&
+          engine.lastPreparedParameterValue == -6.0F &&
+          accepted(dispatcher.dispatch(commands::SetProcessorParameter{labT, {6}, 22.0F})) &&
+          engine.find(labT)->parameters[5].value == 22.0F &&
+          accepted(dispatcher.dispatch(commands::SetProcessorBypass{labT, true})) &&
+          engine.find(labT)->bypassed, "live gain in dB, drive and bypass");
 
     std::cout << "Processor command tests passed\n";
     return EXIT_SUCCESS;

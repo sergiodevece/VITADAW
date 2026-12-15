@@ -13,9 +13,9 @@ commands::CommandResult DawApplication::persistenceCommand(const commands::Comma
         if (transport_.playback != transport::PlaybackState::stopped)
             result = {PersistenceCode::transportMustBeStopped, PersistencePhase::validate};
         else if (const auto* load = std::get_if<commands::LoadProject>(&command))
-            result = loadProject(load->path, load->discardUnsaved);
+            result = loadProject(*load);
         else if (const auto* save = std::get_if<commands::SaveProjectAs>(&command))
-            result = saveProject(save->path);
+            result = saveProject(save->path, save->mode);
         else result = saveProject(session_.projectFilePath);
     } catch (const std::bad_alloc&) {
         result = {PersistenceCode::capacityExceeded, PersistencePhase::prepare};
@@ -27,36 +27,55 @@ commands::CommandResult DawApplication::persistenceCommand(const commands::Comma
     return {status, {}, commands::CommandError::none, std::move(result)};
 }
 
-PersistenceResult DawApplication::saveProject(std::filesystem::path path) {
+PersistenceResult DawApplication::saveProject(std::filesystem::path path,
+                                               commands::SaveProjectAs::Mode mode) {
+    using Mode = commands::SaveProjectAs::Mode;
     if (path.empty()) return {PersistenceCode::savePathRequired, PersistencePhase::validate};
     if (!path.is_absolute()) return {PersistenceCode::schemaValidationFailed, PersistencePhase::validate};
     path = path.lexically_normal();
+    if ((mode == Mode::recoveryCopy) != (path.extension() == ".autosave") ||
+        (mode == Mode::recoveryCopy && path == session_.projectFilePath))
+        return {PersistenceCode::schemaValidationFailed, PersistencePhase::validate};
+    for (const auto& source : session_.project.sources())
+        if (source.media.originalPath == path)
+            return {PersistenceCode::mediaChanged, PersistencePhase::validate};
     const auto token = session_.history.currentStateToken();
     auto encoded = serializeProject(session_.project, path);
     if (!encoded.result.success()) return std::move(encoded.result);
     // Path/token are fully staged before native replace. On durabilityUncertain
     // the new bytes may be visible, but session metadata deliberately stays put.
-    auto result = files_.replace(path, encoded.bytes);
-    if (!result.success()) return result;
+    auto result = mode == Mode::replace ? files_.replace(path, encoded.bytes)
+                                        : files_.createExclusive(path, encoded.bytes);
+    if (!result.success() || mode == Mode::recoveryCopy) return result;
     session_.projectFilePath.swap(path);
     session_.savedStateToken = token;
     return {};
 }
 
-PersistenceResult DawApplication::loadProject(std::filesystem::path path, bool discard) {
-    if (session_.dirty() && !discard)
+PersistenceResult DawApplication::loadProject(const commands::LoadProject& request) {
+    using Source = commands::LoadProject::Source;
+    if (session_.dirty() && !request.discardUnsaved)
         return {PersistenceCode::unsavedChanges, PersistencePhase::validate};
-    if (!path.is_absolute()) return {PersistenceCode::schemaValidationFailed, PersistencePhase::validate};
+    const bool blank = request.source == Source::emptySession;
+    if ((blank ? !request.path.empty() : !request.path.is_absolute()) ||
+        (!request.relinkDirectory.empty() && (blank || !request.relinkDirectory.is_absolute())))
+        return {PersistenceCode::schemaValidationFailed, PersistencePhase::validate};
     if (!session_.history.canCreateState()) return {PersistenceCode::capacityExceeded, PersistencePhase::prepare};
-    path = path.lexically_normal();
-    auto read = files_.read(path, maximumDocumentBytes);
-    if (!read.result.success()) return std::move(read.result);
-    auto decoded = deserializeProject({reinterpret_cast<const char*>(read.bytes.data()), read.bytes.size()});
-    if (!decoded.result.success()) return std::move(decoded.result);
-    // Release input storage before decoding PCM.
-    std::vector<std::byte>{}.swap(read.bytes);
-    auto data = decoded.project->documentData();
-    decoded.project.reset();
+    auto path = request.path.lexically_normal();
+    const bool recovered = request.source == Source::recoveryCopy || path.extension() == ".autosave";
+    bool relinked{};
+    std::unique_ptr<project::ProjectState> incoming;
+    if (blank) {
+        incoming = std::make_unique<project::ProjectState>(session_.project.sampleRate());
+    } else {
+        auto read = files_.read(path, maximumDocumentBytes);
+        if (!read.result.success()) return std::move(read.result);
+        auto decoded = deserializeProject({reinterpret_cast<const char*>(read.bytes.data()), read.bytes.size()});
+        if (!decoded.result.success()) return std::move(decoded.result);
+        incoming = std::move(decoded.project);
+    } // Release input bytes before decoding PCM.
+    auto data = incoming->documentData();
+    incoming.reset();
     if (musicalRevision_ == UINT64_MAX) return {PersistenceCode::capacityExceeded, PersistencePhase::prepare};
     auto musicalMap = musical::PreparedMusicalTimeMap::compile(data.musicalTime, data.settings.sampleRate, musicalRevision_ + 1);
     if (!musicalMap) return {PersistenceCode::semanticValidationFailed, PersistencePhase::prepare};
@@ -72,10 +91,16 @@ PersistenceResult DawApplication::loadProject(std::filesystem::path path, bool d
     std::size_t candidateBytes{};
     constexpr std::size_t budget = 512U * 1024U * 1024U;
     for (auto& source : data.sources) {
-        std::array<std::filesystem::path, 2> paths;
+        std::array<std::filesystem::path, 3> paths;
         if (source.media.projectRelativePath)
             paths[0] = (path.parent_path() / *source.media.projectRelativePath).lexically_normal();
         paths[1] = source.media.originalPath;
+        // Only try a basename in the explicitly selected folder. Never scan
+        // directories, trust a filename alone, or skip SHA/shape validation.
+        const auto& original = paths[1].empty() ? paths[0] : paths[1];
+        const auto name = original.filename();
+        if (!request.relinkDirectory.empty() && !name.empty() && name != "." && name != "..")
+            paths[2] = request.relinkDirectory / name;
         PersistenceResult failure{PersistenceCode::missingMedia, PersistencePhase::media};
         bool prepared{};
         for (const auto& mediaPath : paths) {
@@ -101,6 +126,8 @@ PersistenceResult DawApplication::loadProject(std::filesystem::path path, bool d
                 audioEngine_.preparedAudioBytes() + candidateBytes, budget);
             if (!bytes.isValid()) return {PersistenceCode::capacityExceeded, PersistencePhase::prepare};
             candidateBytes += static_cast<std::size_t>(source.frameCount.value) * metadata.channelCount * sizeof(float);
+            if (mediaPath == paths[2] && mediaPath != paths[0] && mediaPath != paths[1])
+                relinked = true;
             source.media.originalPath = mediaPath;
             if (media.prepared->waveform) {
                 const auto waveformStored = candidateWaveforms.store(
@@ -124,7 +151,7 @@ PersistenceResult DawApplication::loadProject(std::filesystem::path path, bool d
         if (!prepared) {
             failure.entityKind = "source";
             failure.entityId = std::to_string(source.id.value);
-            failure.path = source.media.originalPath;
+            failure.path = original;
             return failure;
         }
     }
@@ -132,24 +159,32 @@ PersistenceResult DawApplication::loadProject(std::filesystem::path path, bool d
     if (!candidate) return {PersistenceCode::semanticValidationFailed, PersistencePhase::validate};
     auto plan = audioEngine_.prepareProjectReplacement(makePlanSpecification(*candidate), std::move(resources));
     if (!plan.success()) return {PersistenceCode::preparationFailed, PersistencePhase::prepare};
+    // Recovery opens an untitled, dirty document. Save must never write the
+    // checkpoint. A verified relink also needs an explicit save to persist.
+    if (recovered) path.clear();
     struct Context {
         DawApplication* app;
+        bool dirty;
         project::ProjectState* project;
         std::filesystem::path* path;
         std::unique_ptr<const musical::PreparedMusicalTimeMap>* musicalMap;
         std::optional<audio::PreparedLoopView>* loopView;
         audio::PreparedAudibilityState audibility;
         waveform::WaveformCache* waveforms;
-    } context{this, candidate.get(), &path, &musicalMap.value, &loopView,
+    } context{this, recovered || relinked, candidate.get(), &path, &musicalMap.value, &loopView,
               resolveAudibility(*candidate), &candidateWaveforms};
     const audio::AudioFileCommitAction commit{&context, [](void* raw) noexcept {
         auto& c = *static_cast<Context*>(raw);
         c.app->session_.adopt(*c.project, *c.path, *c.waveforms);
+        if (c.dirty) c.app->session_.savedStateToken = {}; // Tokens start at 1.
         c.app->musicalTime_.swap(*c.musicalMap);
         c.app->preparedLoopView_.swap(*c.loopView);
         ++c.app->musicalRevision_;
         c.app->audibility_ = c.audibility;
         c.app->lastCommittedUnappliedEarlyFrames_ = 0;
+        c.app->recordingPhase_ = audio::RecordingPhase::idle;
+        c.app->recordingError_.clear();
+        c.app->activePunch_.reset();
         c.app->transport_.stopAndRewind();
         c.app->transport_.setDuration(c.app->session_.project.duration());
     }};

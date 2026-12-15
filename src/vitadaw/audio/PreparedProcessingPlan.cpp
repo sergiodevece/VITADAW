@@ -291,6 +291,7 @@ static ProcessingPlanPreparationResult prepareProcessingPlanImpl(
         trackIds.reserve(specification.tracks.size());
         for (const auto& track : specification.tracks) {
             if (!track.id.isValid() || !track.mix.isValid() ||
+                (track.automation && !track.automation->isValid()) ||
                 !track.destination.isValid() ||
                 !trackIds.insert(track.id.value).second) {
                 return {nullptr, "Invalid or duplicate track routing state"};
@@ -648,6 +649,11 @@ static ProcessingPlanPreparationResult prepareProcessingPlanImpl(
             }
             PreparedTrackRoute route;
             route.source = source;
+            if (track.automation) {
+                const auto& ramp = *track.automation;
+                route.automation = {1.0 / static_cast<double>(ramp.end.value),
+                                    mixer::prepareLinear(ramp.gain.linear(), ramp.pan)};
+            }
             route.id = track.id;
             route.layout = track.clips.empty() && preparedSource != legacySources.end() &&
                                    preparedSource->channelCount == 2
@@ -718,6 +724,9 @@ static ProcessingPlanPreparationResult prepareProcessingPlanImpl(
                      sourceFound->sampleRate.hertz() /
                          specification.projectSampleRate.hertz(), clip.duration.value, {}, {}});
                 auto& numericClip = plan.clips.back();
+                if (!clip.envelope.valid(clip.duration.value))
+                    return {nullptr, "Invalid region envelope"};
+                numericClip.envelope = clip.envelope;
                 numericClip.exactStart = clip.projectStart.value;
                 numericClip.exactSource = exact::sourceForPreparation(sourceFound->sampleRate.hertz(),
                     specification.projectSampleRate.hertz(), clip.duration.value, clip.sourceOffset.value, plan.exactClock);

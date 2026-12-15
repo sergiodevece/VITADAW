@@ -1,5 +1,6 @@
 #include "vitadaw/processors/GainProcessor.h"
 
+#include "vitadaw/processors/AudioPro.h"
 #include <algorithm>
 #include <cmath>
 
@@ -13,8 +14,8 @@ class InternalAudioProcessorFactory final : public IAudioProcessorFactory {
 public:
     std::unique_ptr<IAudioProcessor> create(
         const ProcessorState& state) const override {
-        if (state.type.identifier != internalGainProcessorType ||
-            state.parameters.size() != 1 ||
+        if (state.type.identifier != internalGainProcessorType) return createAudioPro(state);
+        if (state.parameters.size() != 1 ||
             state.parameters.front().id != gainParameterId) {
             return {};
         }

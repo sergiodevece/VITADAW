@@ -2,7 +2,10 @@
 #include "vitadaw/audio/AudioPreparationPolicy.h"
 #include "vitadaw/audio/RecordingRecovery.h"
 #include "vitadaw/platform/files/ProjectFileIO.h"
+#include "vitadaw/platform/files/PcmExportEncoding.h"
+#include <atomic>
 #include "vitadaw/platform/juce/RecordingInputSetupPolicy.h"
+#include "vitadaw/platform/juce/AudioRouteIdentity.h"
 
 #include <juce_audio_formats/juce_audio_formats.h>
 
@@ -135,31 +138,32 @@ private:
     juce::int64 position_{};
 };
 
-// Float32 WAV streaming is deliberately a small platform-side sink, rather
-// than a second renderer. The header is complete before rendering starts,
-// while the sample payload is consumed block-by-block from OfflineRenderer.
-class FloatWavStreamWriter final {
+class PcmStreamWriter final {
 public:
-    FloatWavStreamWriter(JuceAudioDeviceAdapter::ExclusiveTemporaryFile&& temporary,
-                         std::uint32_t sampleRate, std::uint32_t channels,
-                         std::uint32_t dataBytes, std::size_t blockCapacity,
-                         files::RecordingIoFaultInjection* fileFaults,
-                         bool failInitialisation, bool failWrite,
-                         bool failFinalization)
+    PcmStreamWriter(JuceAudioDeviceAdapter::ExclusiveTemporaryFile&& temporary,
+                    files::PcmExportFormat format, const audio::WavExportRequest& request,
+                    std::uint32_t sampleRate, std::uint32_t channels,
+                    std::uint32_t dataBytes, std::size_t blockCapacity,
+                    files::RecordingIoFaultInjection* fileFaults,
+                    bool failInitialisation, bool failWrite,
+                    bool failFinalization)
         // release() occurs only while directly constructing this noexcept RAII
         // owner. If allocation of the writer itself fails, temporary still owns
         // the descriptor; if later construction throws, file_ closes it.
-        : file_(temporary.release(), fileFaults), blockCapacity_(blockCapacity),
+        : file_(temporary.release(), fileFaults), format_(format),
+          encoder_(format, request.dither, request.stem ? request.stem->value : 0),
+          blockCapacity_(blockCapacity), channelCount_(channels),
+          needsPad_((dataBytes & 1U) != 0),
           failWrite_(failWrite), failFinalization_(failFinalization) {
         if (failInitialisation) throw std::bad_alloc{};
-        writeHeader(sampleRate, channels, dataBytes);
-        if (error_ == nullptr) {
-            const auto bytes = blockCapacity * static_cast<std::size_t>(channels) *
-                               sizeof(float);
-            interleaved_.resize(bytes);
-        }
+        const auto header = format.header(sampleRate, channels, dataBytes);
+        if (!file_.write(header.data(), format.headerBytes(), false))
+            fail("Audio export header write failed");
+        else
+            interleaved_.resize(blockCapacity * channels * format.bytesPerSample);
     }
 
+    [[nodiscard]] std::uint64_t clippedSamples() const noexcept { return encoder_.clippedSamples(); }
     [[nodiscard]] bool ready() const noexcept { return error_ == nullptr; }
     [[nodiscard]] const char* error() const noexcept { return error_; }
 
@@ -167,24 +171,25 @@ public:
         if (!ready() || !block.isValid() ||
             block.channelCount != channelCount_ ||
             block.frameCount > blockCapacity_) {
-            fail("WAV export received an invalid audio block");
+            fail("Audio export received an invalid audio block");
             return false;
         }
         if (failWrite_) {
-            fail("Injected WAV export write failure");
+            fail("Injected audio export write failure");
             return false;
         }
         std::size_t byteOffset{};
         for (std::size_t frame = 0; frame < block.frameCount; ++frame) {
             for (std::size_t channel = 0; channel < block.channelCount; ++channel) {
-                const auto bits = std::bit_cast<std::uint32_t>(
-                    block.channels[channel][frame]);
-                writeUint32(interleaved_.data() + byteOffset, bits);
-                byteOffset += sizeof(std::uint32_t);
+                if (!encoder_.encode(block.channels[channel][frame], interleaved_.data() + byteOffset)) {
+                    fail("Non-finite audio cannot be exported");
+                    return false;
+                }
+                byteOffset += format_.bytesPerSample;
             }
         }
         if (!file_.write(interleaved_.data(), byteOffset, false)) {
-            fail(file_.error() == nullptr ? "WAV export audio write failed"
+            fail(file_.error() == nullptr ? "Audio export write failed"
                                           : file_.error());
             return false;
         }
@@ -194,17 +199,22 @@ public:
     [[nodiscard]] bool finalize() noexcept {
         if (!ready()) return false;
         if (failFinalization_) {
-            fail("Injected WAV export finalization failure");
+            fail("Injected audio export finalization failure");
+            return false;
+        }
+        const std::byte zero{};
+        if (needsPad_ && !file_.write(&zero, 1, false)) {
+            fail("Audio export final padding failed");
             return false;
         }
         file_.setFinalizing();
         if (!file_.sync()) {
-            fail(file_.error() == nullptr ? "WAV export file fsync failed"
+            fail(file_.error() == nullptr ? "Audio export file fsync failed"
                                           : file_.error());
             return false;
         }
         if (!file_.close()) {
-            fail(file_.error() == nullptr ? "WAV export file close failed"
+            fail(file_.error() == nullptr ? "Audio export file close failed"
                                           : file_.error());
             return false;
         }
@@ -212,69 +222,18 @@ public:
     }
 
 private:
-    static void writeUint16(std::byte* destination, std::uint16_t value) noexcept {
-        destination[0] = static_cast<std::byte>(value & 0xffU);
-        destination[1] = static_cast<std::byte>((value >> 8U) & 0xffU);
-    }
-
-    static void writeUint32(std::byte* destination, std::uint32_t value) noexcept {
-        for (std::size_t index = 0; index < 4; ++index) {
-            destination[index] = static_cast<std::byte>(
-                (value >> (index * 8U)) & 0xffU);
-        }
-    }
-
     void fail(const char* message) noexcept {
         if (error_ == nullptr) error_ = message;
     }
 
-    void writeHeader(std::uint32_t sampleRate, std::uint32_t channels,
-                     std::uint32_t dataBytes) noexcept {
-        static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
-        if (channels == 0 || channels > 2) {
-            fail("WAV export writer configuration is invalid");
-            return;
-        }
-        const auto blockAlign = static_cast<std::uint64_t>(channels) * sizeof(float);
-        const auto byteRate = static_cast<std::uint64_t>(sampleRate) * blockAlign;
-        if (blockAlign > std::numeric_limits<std::uint16_t>::max() ||
-            byteRate > std::numeric_limits<std::uint32_t>::max() ||
-            dataBytes > std::numeric_limits<std::uint32_t>::max() - 36U) {
-            fail("WAV export size exceeds classic WAV limits");
-            return;
-        }
-        channelCount_ = channels;
-        std::array<std::byte, 44> header{};
-        constexpr std::array<char, 4> riff{'R', 'I', 'F', 'F'};
-        constexpr std::array<char, 4> wave{'W', 'A', 'V', 'E'};
-        constexpr std::array<char, 4> format{'f', 'm', 't', ' '};
-        constexpr std::array<char, 4> data{'d', 'a', 't', 'a'};
-        for (std::size_t index = 0; index < 4; ++index) {
-            header[index] = static_cast<std::byte>(riff[index]);
-            header[8 + index] = static_cast<std::byte>(wave[index]);
-            header[12 + index] = static_cast<std::byte>(format[index]);
-            header[36 + index] = static_cast<std::byte>(data[index]);
-        }
-        writeUint32(header.data() + 4, 36U + dataBytes);
-        writeUint32(header.data() + 16, 16U);
-        writeUint16(header.data() + 20, 3U); // IEEE float
-        writeUint16(header.data() + 22, static_cast<std::uint16_t>(channels));
-        writeUint32(header.data() + 24, sampleRate);
-        writeUint32(header.data() + 28, static_cast<std::uint32_t>(byteRate));
-        writeUint16(header.data() + 32, static_cast<std::uint16_t>(blockAlign));
-        writeUint16(header.data() + 34, 32U);
-        writeUint32(header.data() + 40, dataBytes);
-        if (!file_.write(header.data(), header.size(), false)) {
-            fail(file_.error() == nullptr ? "WAV export header write failed"
-                                          : file_.error());
-        }
-    }
-
     files::RecordingFileHandle file_;
+    files::PcmExportFormat format_;
+    files::PcmExportEncoder encoder_;
     std::vector<std::byte> interleaved_;
     std::size_t blockCapacity_{};
     std::size_t channelCount_{};
     const char* error_{};
+    bool needsPad_{};
     bool failWrite_{};
     bool failFinalization_{};
 };
@@ -483,9 +442,109 @@ void JuceAudioDeviceAdapter::shutdown() noexcept {
     closeDevice(true);
 }
 
+void JuceAudioDeviceAdapter::rememberCertifiedRoute(juce::AudioIODevice& device) {
+    // Loopback temporarily narrows the active masks. Never make its probe the
+    // target of an automatic reopen.
+    if (reconnectPending_ || loopbackCheckpoint_ || certifiedDevice_ != &device ||
+        (lastRoute_ && lastRoute_->generation == certifiedDeviceGeneration_)) return;
+    auto* type = deviceManager_.getCurrentDeviceTypeObject();
+    if (type == nullptr) { lastRoute_.reset(); return; }
+    const auto setup = deviceManager_.getAudioDeviceSetup();
+    lastRoute_ = ReconnectRoute{
+        {setup, type, certifiedDeviceSampleRate_, certifiedDeviceBufferSize_,
+         device.getActiveInputChannels(), device.getActiveOutputChannels()},
+        detail::routeIdentity(type->getTypeName(), setup.inputDeviceName),
+        detail::routeIdentity(type->getTypeName(), setup.outputDeviceName),
+        certifiedDeviceGeneration_};
+}
+
+void JuceAudioDeviceAdapter::observeRemoval() {
+    if (deviceManager_.getCurrentAudioDevice() || !lastRoute_) return;
+    detachAudioCallback(true);
+    if (!loopbackLatencyReadModel_.busy()) invalidateLoopbackCalibration();
+    reconnectPending_ = true;
+    attemptedSinceArrival_ = false;
+}
+
+audio::AudioDeviceConfigurationChangeResult JuceAudioDeviceAdapter::reconnect(bool manual) {
+    // Message thread. One attempt per arrival, only after cleanup of the lost
+    // take and the loopback probe. A manual retry cannot change the route.
+    if (!reconnectPending_ || !lastRoute_ || deviceManager_.getCurrentAudioDevice() ||
+        recordingWriter_ || recordingFile_ || recordingSnapshot().busy() ||
+        pendingMonitoringPreflight_ || loopbackCheckpoint_ || loopbackProbe_.active() ||
+        loopbackLatencyReadModel_.busy() ||
+        pendingLifecycleEvent_.load(std::memory_order_acquire) != PendingLifecycleEvent::none)
+        return {false, "No disconnected audio route is ready for retry"};
+    const auto& wanted = lastRoute_->device;
+    auto* type = deviceManager_.getCurrentDeviceTypeObject();
+    if (type == nullptr || type != wanted.deviceType)
+        return {false, "The original audio backend is unavailable"};
+    const auto& input = wanted.setup.inputDeviceName;
+    const auto& output = wanted.setup.outputDeviceName;
+    if (output.isEmpty() || !type->getDeviceNames(false).contains(output) ||
+        (input.isNotEmpty() && !type->getDeviceNames(true).contains(input))) {
+        attemptedSinceArrival_ = false;
+        return {false, "Waiting for the previous input and output devices"};
+    }
+    if (!manual && attemptedSinceArrival_) return {};
+    attemptedSinceArrival_ = true;
+    const auto identityMatches = [&] {
+        return lastRoute_->outputIdentity.isNotEmpty() &&
+            (input.isEmpty() || lastRoute_->inputIdentity.isNotEmpty()) &&
+            detail::routeIdentity(type->getTypeName(), output) == lastRoute_->outputIdentity &&
+            detail::routeIdentity(type->getTypeName(), input) == lastRoute_->inputIdentity;
+    };
+    const auto reject = [this](std::string reason) {
+        detachAudioCallback(true);
+        deviceManager_.closeAudioDevice();
+        certifiedDeviceSampleRate_ = {};
+        certifiedDeviceBufferSize_ = 0;
+        certifiedDevice_ = nullptr;
+        realtimeEngine_.deviceError();
+        invalidateDeviceLatencyReadModel(reason);
+        stateModel_.markError(reason);
+        publishState();
+        return audio::AudioDeviceConfigurationChangeResult{false, std::move(reason)};
+    };
+    try {
+        if (!identityMatches()) return reject("Device identity changed or could not be verified");
+        auto setup = wanted.setup;
+        setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
+        setup.inputChannels = wanted.activeInputChannels;
+        setup.outputChannels = wanted.activeOutputChannels;
+        setup.sampleRate = wanted.sampleRate.hertz();
+        setup.bufferSize = static_cast<int>(wanted.bufferSize);
+        const auto error = deviceManager_.setAudioDeviceSetup(setup, false);
+        if (error.isNotEmpty()) return reject(error.toStdString());
+        auto* device = deviceManager_.getCurrentAudioDevice();
+        const auto actual = deviceManager_.getAudioDeviceSetup();
+        if (!device || !device->isOpen() || !device->isPlaying() ||
+            type != deviceManager_.getCurrentDeviceTypeObject() ||
+            actual.inputDeviceName != input || actual.outputDeviceName != output ||
+            device->getCurrentSampleRate() != setup.sampleRate ||
+            device->getCurrentBufferSizeSamples() != setup.bufferSize ||
+            device->getActiveInputChannels() != setup.inputChannels ||
+            device->getActiveOutputChannels() != setup.outputChannels || !identityMatches())
+            return reject("Device format, identity or channel routing changed");
+        std::string preparationError;
+        if (!reprepareForCurrentDevice(preparationError)) return reject(std::move(preparationError));
+        attachAudioCallback(true);
+        if (!callbackRegistered_ || realtimeEngine_.deviceState() != audio::DeviceProcessingState::operational)
+            return reject("Audio callback could not be restarted");
+        refreshState();
+        if (stateModel_.state().status != audio::AudioDeviceStatus::active)
+            return reject("Audio device could not be revalidated");
+        reconnectPending_ = false;
+        return {true, {}};
+    } catch (const std::exception& e) {
+        return reject(e.what());
+    }
+}
+
 void JuceAudioDeviceAdapter::pollDeviceLifecycle() {
     const auto event = pendingLifecycleEvent_.exchange(PendingLifecycleEvent::none,
                                                         std::memory_order_acq_rel);
+    if (event != PendingLifecycleEvent::none) observeRemoval();
     if (event == PendingLifecycleEvent::error) {
         failLoopbackForDeviceChange(true);
         // audioDeviceError may arrive on an unspecified JUCE thread. It only
@@ -518,6 +577,10 @@ void JuceAudioDeviceAdapter::pollDeviceLifecycle() {
         return;
     }
 
+    if (reconnectPending_) {
+        static_cast<void>(reconnect(false));
+        return;
+    }
     auto* device = deviceManager_.getCurrentAudioDevice();
     if (device != nullptr) {
         const auto actualRate = timeline::SampleRate{device->getCurrentSampleRate()};
@@ -946,48 +1009,78 @@ audio::OfflineRenderResult JuceAudioDeviceAdapter::renderOffline(
                                 request, callbacks);
 }
 
+audio::ExportSnapshot JuceAudioDeviceAdapter::captureExport(std::string& error) const {
+    // All reads of adapter state occur on the application thread. The closure
+    // owns the frozen specification and shared immutable PCM, never "this".
+    OfflineRenderSnapshot snapshot;
+    if (!captureOfflineRenderSnapshot(snapshot, error)) return {};
+    return [snapshot = std::move(snapshot), faults = wavExportFaults_](
+        const audio::WavExportRequest& request, audio::OfflineRenderCallbacks callbacks) {
+        return exportSnapshot(snapshot, faults, request, callbacks);
+    };
+}
+
 audio::WavExportResult JuceAudioDeviceAdapter::exportWav(
     const audio::WavExportRequest& request,
     audio::OfflineRenderCallbacks callbacks) {
+    std::string error;
+    auto job = captureExport(error);
+    if (!job) return {audio::WavExportStatus::preparationFailed, {}, {}, {}, std::move(error), {}};
+    return job(request, callbacks);
+}
+
+audio::WavExportResult JuceAudioDeviceAdapter::exportSnapshot(
+    const OfflineRenderSnapshot& snapshot, const WavExportFaultInjection& faults,
+    const audio::WavExportRequest& request, audio::OfflineRenderCallbacks callbacks) {
     audio::WavExportResult result;
-    if (request.destination.empty() || request.destination.filename().empty() ||
-        request.destination.extension() != ".wav") {
-        result.errorMessage = "WAV export requires a destination ending in .wav";
+    const auto format = files::PcmExportFormat::from(request.encoding);
+    const auto extension = request.destination.extension();
+    if (!format || (format->aiff ? extension != ".aif" && extension != ".aiff"
+                                  : extension != ".wav") ||
+        (request.dither && format->bytesPerSample == 4)) {
+        result.errorMessage = "Export format, file extension or dither setting is invalid";
         return result;
     }
 
-    OfflineRenderSnapshot snapshot;
-    std::string snapshotError;
-    if (!captureOfflineRenderSnapshot(snapshot, snapshotError)) {
-        result.status = audio::WavExportStatus::preparationFailed;
-        result.errorMessage = std::move(snapshotError);
-        return result;
+    auto specification = snapshot.specification;
+    if (request.stem) {
+        bool found{};
+        for (auto& track : specification.tracks) {
+            if (track.id == *request.stem) found = true;
+            else track.mix.muted = true;
+        }
+        if (!found) {
+            result.errorMessage = "Export track no longer exists";
+            return result;
+        }
+        // Pre-fader taps precede mute. Isolate them explicitly as well.
+        for (auto& send : specification.sends) {
+            const auto* source = std::get_if<tracks::TrackId>(&send.source);
+            if (source && *source != *request.stem) send.mix.muted = true;
+        }
     }
+
     const auto totalFrames = audio::offlineRenderOutputFrameCount(
         request.render, snapshot.specification.projectSampleRate);
     if (!totalFrames) {
-        result.errorMessage = "Invalid WAV export range or configuration";
+        result.errorMessage = "Invalid audio export range or configuration";
         return result;
     }
     const auto rate = request.render.sampleRate.hertz();
     if (!std::isfinite(rate) || rate < 1.0 || std::floor(rate) != rate ||
         rate > static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
-        result.errorMessage = "WAV export requires an integral representable sample rate";
+        result.errorMessage = "Audio export requires an integral representable sample rate";
         return result;
     }
     const auto channelCount = request.render.outputChannelCount;
-    const auto bytesPerFrame = static_cast<std::uint64_t>(channelCount) * sizeof(float);
+    const auto bytesPerFrame = channelCount * format->bytesPerSample;
     const auto totalFrameCount = static_cast<std::uint64_t>(*totalFrames);
-    if (channelCount < 1 || channelCount > 2 ||
-        totalFrameCount > (std::numeric_limits<std::uint32_t>::max() - 36U) /
-                              bytesPerFrame) {
-        result.errorMessage = "WAV export exceeds the classic WAV 4 GiB data limit";
+    if (!format->fits(totalFrameCount, channelCount, static_cast<std::uint32_t>(rate))) {
+        result.errorMessage = "Export exceeds the container size or byte rate limit";
         return result;
     }
-    if (request.render.processingBlockSize >
-        std::numeric_limits<std::size_t>::max() /
-            (static_cast<std::size_t>(channelCount) * sizeof(float))) {
-        result.errorMessage = "WAV export block size overflows the platform size type";
+    if (request.render.processingBlockSize > audio::defaultProcessingMemoryBudgetBytes / bytesPerFrame) {
+        result.errorMessage = "Audio export block size exceeds the processing budget";
         return result;
     }
 
@@ -995,30 +1088,32 @@ audio::WavExportResult JuceAudioDeviceAdapter::exportWav(
     const auto directory = request.destination.parent_path();
     if (directory.empty() || !std::filesystem::is_directory(directory, filesystemError) ||
         filesystemError) {
-        result.errorMessage = "WAV export destination directory is unavailable";
+        result.errorMessage = "Audio export destination directory is unavailable";
         return result;
     }
     if (std::filesystem::exists(request.destination, filesystemError)) {
         result.status = audio::WavExportStatus::destinationExists;
-        result.errorMessage = "WAV export destination already exists and will not be replaced";
+        result.errorMessage = "Audio export destination already exists and will not be replaced";
         return result;
     }
     if (filesystemError) {
         result.status = audio::WavExportStatus::temporaryCreationFailed;
-        result.errorMessage = "WAV export destination could not be inspected";
+        result.errorMessage = "Audio export destination could not be inspected";
         return result;
     }
 
     std::filesystem::path temporary;
     std::optional<ExclusiveTemporaryFile> exclusive;
+    static std::atomic<std::uint64_t> nextNonce{1};
     for (;;) {
-        if (nextExportTemporaryNonce_ == 0) {
+        const auto nonce = nextNonce.fetch_add(1, std::memory_order_relaxed);
+        if (nonce == 0) {
             result.status = audio::WavExportStatus::temporaryCreationFailed;
-            result.errorMessage = "WAV export temporary counter exhausted";
+            result.errorMessage = "Audio export temporary counter exhausted";
             return result;
         }
         temporary = directory / ("." + request.destination.filename().string() +
-            ".export." + std::to_string(nextExportTemporaryNonce_++) + ".part.wav");
+            ".export." + std::to_string(nonce) + ".part" + extension.string());
         exclusive = createExclusiveTemporaryFile(temporary, filesystemError);
         if (exclusive) break;
         if (filesystemError == std::errc::file_exists) {
@@ -1026,7 +1121,7 @@ audio::WavExportResult JuceAudioDeviceAdapter::exportWav(
             continue;
         }
         result.status = audio::WavExportStatus::temporaryCreationFailed;
-        result.errorMessage = "WAV export temporary could not be created";
+        result.errorMessage = "Audio export temporary could not be created";
         return result;
     }
     result.retainedTemporaryFile = temporary;
@@ -1042,27 +1137,27 @@ audio::WavExportResult JuceAudioDeviceAdapter::exportWav(
     };
 
     files::RecordingIoFaultInjection fileFaults;
-    fileFaults.failSync = wavExportFaults_.failFileSync;
-    fileFaults.failClose = wavExportFaults_.failFileClose;
-    std::unique_ptr<FloatWavStreamWriter> writer;
+    fileFaults.failSync = faults.failFileSync;
+    fileFaults.failClose = faults.failFileClose;
+    std::unique_ptr<PcmStreamWriter> writer;
     try {
-        writer = std::make_unique<FloatWavStreamWriter>(
-            std::move(*exclusive), static_cast<std::uint32_t>(rate), channelCount,
+        writer = std::make_unique<PcmStreamWriter>(
+            std::move(*exclusive), *format, request, static_cast<std::uint32_t>(rate), channelCount,
             static_cast<std::uint32_t>(totalFrameCount * bytesPerFrame),
             request.render.processingBlockSize, &fileFaults,
-            wavExportFaults_.failInitialisation, wavExportFaults_.failWrite,
-            wavExportFaults_.failFinalization);
+            faults.failInitialisation, faults.failWrite,
+            faults.failFinalization);
     } catch (const std::bad_alloc&) {
         return retainFailure(audio::WavExportStatus::wavInitialisationFailed,
-                             "Not enough memory to initialise WAV export");
+                             "Not enough memory to initialise audio export");
     } catch (...) {
         return retainFailure(audio::WavExportStatus::wavInitialisationFailed,
-                             "WAV export writer could not be initialised");
+                             "Audio export writer could not be initialised");
     }
     if (!writer->ready()) {
         return retainFailure(audio::WavExportStatus::wavInitialisationFailed,
                              writer->error() == nullptr
-                                 ? "WAV export writer could not be initialised"
+                                 ? "Audio export writer could not be initialised"
                                  : writer->error());
     }
 
@@ -1082,7 +1177,7 @@ audio::WavExportResult JuceAudioDeviceAdapter::exportWav(
             if (bridge.callbacks.progress == nullptr) return;
             // Reserve the single terminal frame-count value for confirmed
             // finalization and publication. This remains monotonic and avoids
-            // reporting 100% for a WAV which can still fail to commit.
+            // reporting 100% for a file which can still fail to commit.
             const auto visible = completed.value == total.value
                                      ? timeline::DeviceFrameCount{total.value - 1U}
                                      : completed;
@@ -1091,62 +1186,63 @@ audio::WavExportResult JuceAudioDeviceAdapter::exportWav(
     } bridge{callbacks};
 
     const auto streamed = audio::renderOfflineBlocks(
-        std::move(snapshot.specification), snapshot.sources, request.render,
+        std::move(specification), snapshot.sources, request.render,
         {writer.get(), [](void* context, audio::ConstAudioBlockView block) noexcept {
-             return static_cast<FloatWavStreamWriter*>(context)->write(block);
+             return static_cast<PcmStreamWriter*>(context)->write(block);
          }}, {&bridge, &ExportProgressBridge::cancelled,
               &ExportProgressBridge::reportRenderProgress});
     result.renderedFrames = streamed.renderedFrames;
     if (streamed.status == audio::OfflineRenderStatus::cancelled) {
-        return retainFailure(audio::WavExportStatus::cancelled, "WAV export cancelled");
+        return retainFailure(audio::WavExportStatus::cancelled, "Audio export cancelled");
     }
     if (!streamed.success()) {
         if (streamed.status == audio::OfflineRenderStatus::consumerFailed) {
             return retainFailure(audio::WavExportStatus::wavWriteFailed,
-                writer->error() == nullptr ? "WAV export audio write failed" : writer->error());
+                writer->error() == nullptr ? "Audio export write failed" : writer->error());
         }
         const auto status = streamed.status == audio::OfflineRenderStatus::invalidRequest
                                 ? audio::WavExportStatus::invalidRequest
                                 : audio::WavExportStatus::preparationFailed;
         return retainFailure(status, streamed.errorMessage.empty()
-            ? "WAV export render failed" : streamed.errorMessage);
+            ? "Audio export render failed" : streamed.errorMessage);
     }
     // This is the last cancellable boundary. Once finalization/publication has
     // started, cancellation cannot interrupt an ownership-critical operation.
     if (bridge.cancelled(&bridge)) {
-        return retainFailure(audio::WavExportStatus::cancelled, "WAV export cancelled");
+        return retainFailure(audio::WavExportStatus::cancelled, "Audio export cancelled");
     }
     if (!writer->finalize()) {
         return retainFailure(audio::WavExportStatus::wavFinalizationFailed,
-            writer->error() == nullptr ? "WAV export finalization failed" : writer->error());
+            writer->error() == nullptr ? "Audio export finalization failed" : writer->error());
     }
     if (!pathHasIdentity(temporary, exclusive->identity)) {
         return retainFailure(audio::WavExportStatus::publicationFailed,
-                             "WAV export temporary was replaced before publication");
+                             "Audio export temporary was replaced before publication");
     }
     const char* storageError{};
-    if (wavExportFaults_.failPublication ||
+    if (faults.failPublication ||
         !files::publishRecordingNoReplace(temporary, request.destination, nullptr, storageError)) {
         return retainFailure(audio::WavExportStatus::publicationFailed,
-                             wavExportFaults_.failPublication
-                                 ? "Injected WAV export publication failure"
-                                 : "WAV export final file could not be published");
+                             faults.failPublication
+                                 ? "Injected audio export publication failure"
+                                 : "Audio export final file could not be published");
     }
     result.publishedFile = request.destination;
     if (!pathHasIdentity(request.destination, exclusive->identity)) {
         return retainFailure(audio::WavExportStatus::publicationFailed,
-                             "WAV export publication identity could not be verified");
+                             "Audio export publication identity could not be verified");
     }
-    if (wavExportFaults_.failDirectorySync ||
+    if (faults.failDirectorySync ||
         !files::syncRecordingDirectory(directory, nullptr, storageError)) {
         return retainFailure(audio::WavExportStatus::publicationFailed,
-                             wavExportFaults_.failDirectorySync
-                                 ? "Injected WAV export directory fsync failure"
-                                 : "WAV export directory fsync failed");
+                             faults.failDirectorySync
+                                 ? "Injected audio export directory fsync failure"
+                                 : "Audio export directory fsync failed");
     }
+    result.clippedSamples = writer->clippedSamples();
     result.status = audio::WavExportStatus::success;
     result.warningMessage =
-        "WAV export published; temporary retained as an ownership-safe orphan";
+        "Audio export published; temporary retained as an ownership-safe orphan";
     if (callbacks.progress != nullptr) {
         callbacks.progress(callbacks.context, streamed.totalFrames, streamed.totalFrames);
     }
@@ -1158,23 +1254,26 @@ JuceAudioDeviceAdapter::prepareProcessingPlanWithAudio(
     const audio::ProcessingPlanSpecification& specification,
     media::SourceId source,
     audio::PreparedAudioFilePtr preparedAudio) {
+    std::vector<audio::PreparedSourceAudio> resources;
+    resources.push_back({source, std::move(preparedAudio)});
+    return prepareProcessingPlanWithSources(specification, std::move(resources));
+}
+
+audio::StructuralPlanPreparationResult JuceAudioDeviceAdapter::prepareProcessingPlanWithSources(
+    const audio::ProcessingPlanSpecification& specification,
+    std::vector<audio::PreparedSourceAudio> sources) {
     try {
-        auto* decoded = dynamic_cast<PreparedJuceAudioFile*>(preparedAudio.get());
-        if (decoded == nullptr || !source.isValid() || decoded->audio == nullptr) {
-            return {nullptr, "Invalid prepared audio source"};
-        }
         auto candidate = std::make_unique<PreparedProject>();
-        if (preparedProject_ != nullptr) {
-            candidate->resources = preparedProject_->resources;
+        if (preparedProject_) candidate->resources = preparedProject_->resources;
+        for (auto& source : sources) {
+            auto* decoded = dynamic_cast<PreparedJuceAudioFile*>(source.audio.get());
+            if (!decoded || !decoded->audio || !source.id.isValid())
+                return {nullptr, "Invalid prepared audio source"};
+            if (std::any_of(candidate->resources.begin(), candidate->resources.end(),
+                            [&](const auto& resource) { return resource.id == source.id; }))
+                return {nullptr, "SourceId is already prepared"};
+            candidate->resources.push_back({source.id, std::move(decoded->audio)});
         }
-        if (std::any_of(candidate->resources.begin(),
-                        candidate->resources.end(),
-                        [source](const auto& resource) {
-                            return resource.id == source;
-                        })) {
-            return {nullptr, "SourceId is already prepared"};
-        }
-        candidate->resources.push_back({source, decoded->audio});
         std::string error;
         if (!prepareProjectPlan(*candidate, specification, error)) {
             return {nullptr, std::move(error)};
@@ -1413,6 +1512,15 @@ bool JuceAudioDeviceAdapter::restoreMonitoringPreflight(
 
 audio::InputMonitoringPreparationResult
 JuceAudioDeviceAdapter::prepareInputMonitoring() {
+    if (!explicitInputDeviceName_.empty()) {
+        auto* type = deviceManager_.getCurrentDeviceTypeObject();
+        const auto selected = deviceManager_.getAudioDeviceSetup().inputDeviceName.toStdString();
+        if (type == nullptr || !type->getDeviceNames(true).contains(explicitInputDeviceName_) ||
+            selected != explicitInputDeviceName_) {
+            monitoringDiagnostic_ = "The explicitly selected monitoring input is unavailable; apply Audio Settings again";
+            return {false, monitoringDiagnostic_};
+        }
+    }
     // Repeated Enable requests never touch an already-certified input route.
     if (monitoringInputDemand_) {
         realtimeEngine_.notifyInputMonitoringHardwarePrepared();
@@ -1844,6 +1952,122 @@ void JuceAudioDeviceAdapter::failLoopbackForDeviceChange(bool deviceLost) noexce
     }
 }
 
+audio::AudioDeviceConfigurationReadModel JuceAudioDeviceAdapter::audioDeviceConfiguration() {
+    audio::AudioDeviceConfigurationReadModel result;
+    if (auto* type = deviceManager_.getCurrentDeviceTypeObject()) {
+        for (const auto& name : type->getDeviceNames(true)) result.inputDevices.push_back(name.toStdString());
+        for (const auto& name : type->getDeviceNames(false)) result.outputDevices.push_back(name.toStdString());
+    }
+    const auto setup = deviceManager_.getAudioDeviceSetup();
+    result.effective.inputDeviceName = setup.inputDeviceName.toStdString();
+    result.effective.outputDeviceName = setup.outputDeviceName.toStdString();
+    auto* device = deviceManager_.getCurrentAudioDevice();
+    if (device != nullptr) {
+        const auto rate = device->getCurrentSampleRate();
+        const auto buffer = device->getCurrentBufferSizeSamples();
+        result.effective.sampleRate = std::isfinite(rate) && rate > 0.0 ? rate : 0.0;
+        result.effective.bufferSize = static_cast<std::uint32_t>(std::max(0, buffer));
+        result.effective.activeInputChannels = static_cast<std::uint32_t>(device->getActiveInputChannels().countNumberOfSetBits());
+        result.effective.activeOutputChannels = static_cast<std::uint32_t>(device->getActiveOutputChannels().countNumberOfSetBits());
+        result.configurationAvailable = device->isOpen() && rate > 0.0 && std::isfinite(rate) && buffer > 0;
+    }
+    const auto stable = result.configurationAvailable && callbackRegistered_ && device->isPlaying() &&
+        device == certifiedDevice_ && result.effective.sampleRate == certifiedDeviceSampleRate_.hertz() &&
+        result.effective.bufferSize == certifiedDeviceBufferSize_ &&
+        pendingLifecycleEvent_.load(std::memory_order_acquire) == PendingLifecycleEvent::none &&
+        realtimeEngine_.deviceState() == audio::DeviceProcessingState::operational &&
+        stateModel_.state().status == audio::AudioDeviceStatus::active;
+    const auto stopped = realtimeEngine_.transportSnapshot().playback == transport::PlaybackState::stopped &&
+        realtimeEngine_.projectedTransportSnapshot().playback == transport::PlaybackState::stopped;
+    const auto recording = recordingSnapshot();
+    result.canApply = stable && stopped && !recording.busy() &&
+        recording.phase != audio::RecordingPhase::finalizing && !recordingWriter_ && !recordingFile_ &&
+        !loopbackLatencyReadModel_.busy() && !loopbackProbe_.active() && !pendingMonitoringPreflight_;
+    result.canRetry = reconnectPending_ && !device && !recordingWriter_ && !recordingFile_ &&
+        !recording.busy() && !loopbackCheckpoint_ && !loopbackLatencyReadModel_.busy();
+    if (result.canRetry) result.diagnostic = stateModel_.state().errorMessage +
+        ". Reconnect the original interface, then retry if needed.";
+    else if (!stable) result.diagnostic = "Audio device lifecycle is not stable";
+    else if (!result.canApply) result.diagnostic = "Stop transport, Recording and loopback before applying Audio Settings";
+    return result;
+}
+
+audio::AudioDeviceCapabilities JuceAudioDeviceAdapter::audioDeviceCapabilities(
+    const std::string& input, const std::string& output) {
+    audio::AudioDeviceCapabilities result;
+    auto* type = deviceManager_.getCurrentDeviceTypeObject();
+    if (type == nullptr || output.empty() || !type->getDeviceNames(false).contains(output) ||
+        (!input.empty() && !type->getDeviceNames(true).contains(input))) {
+        result.errorMessage = "The selected input/output device is unavailable";
+        return result;
+    }
+    try {
+        // Capability-only object: never open it, register a callback or change
+        // the productive setup. CoreAudio supplies the pair's common rates.
+        std::unique_ptr<juce::AudioIODevice> candidate{type->createDevice(output, input)};
+        if (!candidate || candidate->getLastError().isNotEmpty()) {
+            result.errorMessage = candidate ? candidate->getLastError().toStdString() : "Cannot inspect the selected devices";
+            return result;
+        }
+        result.inputChannels = static_cast<std::uint32_t>(candidate->getInputChannelNames().size());
+        result.outputChannels = static_cast<std::uint32_t>(candidate->getOutputChannelNames().size());
+        for (const auto rate : candidate->getAvailableSampleRates())
+            if (std::isfinite(rate) && rate > 0.0) result.sampleRates.push_back(rate);
+        for (const auto size : candidate->getAvailableBufferSizes())
+            if (size > 0) result.bufferSizes.push_back(static_cast<std::uint32_t>(size));
+        std::sort(result.sampleRates.begin(), result.sampleRates.end());
+        result.sampleRates.erase(std::unique(result.sampleRates.begin(), result.sampleRates.end()), result.sampleRates.end());
+        std::sort(result.bufferSizes.begin(), result.bufferSizes.end());
+        result.bufferSizes.erase(std::unique(result.bufferSizes.begin(), result.bufferSizes.end()), result.bufferSizes.end());
+        if (result.sampleRates.empty() || result.bufferSizes.empty() || result.outputChannels == 0 ||
+            (!input.empty() && result.inputChannels == 0))
+            result.errorMessage = "The selected input/output combination has no compatible audio configuration";
+    } catch (const std::exception& error) {
+        result.errorMessage = error.what();
+    }
+    return result;
+}
+
+audio::AudioDeviceConfigurationChangeResult JuceAudioDeviceAdapter::applyAudioDeviceConfiguration(
+    const audio::AudioDeviceConfiguration& request) {
+    if (request.retryDisconnectedRoute) return reconnect(true);
+    const auto before = audioDeviceConfiguration();
+    if (!before.canApply) return {false, before.diagnostic};
+    if (request.inputDeviceName.empty()) return {false, "Select an input device"};
+    const auto capabilities = audioDeviceCapabilities(request.inputDeviceName, request.outputDeviceName);
+    if (!capabilities.errorMessage.empty()) return {false, capabilities.errorMessage};
+    if (std::find(capabilities.sampleRates.begin(), capabilities.sampleRates.end(), request.sampleRate) == capabilities.sampleRates.end())
+        return {false, "The selected sample rate is not supported by this input/output combination"};
+    if (std::find(capabilities.bufferSizes.begin(), capabilities.bufferSizes.end(), request.bufferSize) == capabilities.bufferSizes.end() ||
+        request.bufferSize > static_cast<std::uint32_t>(std::numeric_limits<int>::max()))
+        return {false, "The selected buffer is not supported by this input/output combination"};
+    auto setup = deviceManager_.getAudioDeviceSetup();
+    setup.inputDeviceName = request.inputDeviceName;
+    setup.outputDeviceName = request.outputDeviceName;
+    setup.sampleRate = request.sampleRate;
+    setup.bufferSize = static_cast<int>(request.bufferSize);
+    setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
+    setup.inputChannels.clear();
+    setup.outputChannels.clear();
+    setup.inputChannels.setRange(0, static_cast<int>(std::min(2U, capabilities.inputChannels)), true);
+    setup.outputChannels.setRange(0, static_cast<int>(std::min(2U, capabilities.outputChannels)), true);
+    const auto admission = audioDeviceConfiguration();
+    if (!admission.canApply) return {false, admission.diagnostic};
+    return reconfigureAudioDevice(setup, true);
+}
+
+void JuceAudioDeviceAdapter::invalidateLoopbackCalibration() {
+    if (loopbackLatencyReadModel_.sessionId == 0) return;
+    loopbackLatencyReadModel_.status = audio::LoopbackLatencyStatus::invalidated;
+    loopbackLatencyReadModel_.configurationStillCurrent = false;
+    loopbackLatencyReadModel_.measuredRoundTripFrames.reset();
+    loopbackLatencyReadModel_.minimumFrames.reset();
+    loopbackLatencyReadModel_.maximumFrames.reset();
+    loopbackLatencyReadModel_.jitterFrames.reset();
+    loopbackLatencyReadModel_.residualFrames.reset();
+    loopbackLatencyReadModel_.diagnostic = "Audio configuration changed; run a new loopback measurement";
+}
+
 audio::AudioDeviceBufferChangeResult
 JuceAudioDeviceAdapter::setAudioBufferSize(std::size_t desiredFrames) {
     const auto fail = [this](std::string message) {
@@ -1869,6 +2093,16 @@ JuceAudioDeviceAdapter::setAudioBufferSize(std::size_t desiredFrames) {
         static_cast<std::size_t>(currentBuffer) != certifiedDeviceBufferSize_)
         return fail("Audio device configuration is changing; try again when it is stable");
 
+    auto candidate = deviceManager_.getAudioDeviceSetup();
+    candidate.bufferSize = requested;
+    const auto result = reconfigureAudioDevice(candidate, false);
+    return {result.success, result.errorMessage};
+}
+
+audio::AudioDeviceConfigurationChangeResult JuceAudioDeviceAdapter::reconfigureAudioDevice(
+    const juce::AudioDeviceManager::AudioDeviceSetup& candidate, bool explicitSelection) {
+    auto* device = deviceManager_.getCurrentAudioDevice();
+    const auto previousMonitoringChannels = monitoringInputChannels_;
     const DeviceConfigurationCheckpoint configurationCheckpoint{
         deviceManager_.getAudioDeviceSetup(), deviceManager_.getCurrentDeviceTypeObject(),
         certifiedDeviceSampleRate_,
@@ -1880,51 +2114,65 @@ JuceAudioDeviceAdapter::setAudioBufferSize(std::size_t desiredFrames) {
 
     const auto rollback = [this, &configurationCheckpoint, checkpoint,
                            callbackWasRegistered](std::string message) {
-        const auto restoreError = deviceManager_.setAudioDeviceSetup(
-            configurationCheckpoint.setup, false);
-        auto* restored = deviceManager_.getCurrentAudioDevice();
-        deviceSampleRate_ = timeline::SampleRate{
-            restored != nullptr ? restored->getCurrentSampleRate() : 0.0};
-        const auto restoredSetup = deviceManager_.getAudioDeviceSetup();
-        std::string preparationError;
-        const bool restoredConfiguration = restoreError.isEmpty() && restored != nullptr &&
-            restored->getCurrentBufferSizeSamples() > 0 &&
-            static_cast<std::size_t>(restored->getCurrentBufferSizeSamples()) ==
-                configurationCheckpoint.bufferSize &&
-            deviceSampleRate_ == configurationCheckpoint.sampleRate &&
-            restored->getActiveInputChannels() ==
-                configurationCheckpoint.activeInputChannels &&
-            restored->getActiveOutputChannels() ==
-                configurationCheckpoint.activeOutputChannels &&
-            deviceManager_.getCurrentDeviceTypeObject() == configurationCheckpoint.deviceType &&
-            restoredSetup.inputDeviceName == configurationCheckpoint.setup.inputDeviceName &&
-            restoredSetup.outputDeviceName == configurationCheckpoint.setup.outputDeviceName &&
-            reprepareForCurrentDevice(preparationError) &&
-            realtimeEngine_.restoreTemporalCheckpoint(checkpoint);
-        if (restoredConfiguration && callbackWasRegistered) {
-            try {
-                attachAudioCallback(true);
-            } catch (...) {
-                message += "; previous audio callback could not be restored";
-                clearMonitoringDemandForLoss();
-                realtimeEngine_.deviceErrorPreservingTransport();
-                certifiedDeviceSampleRate_ = {};
-                certifiedDeviceBufferSize_ = 0;
-                certifiedDevice_ = nullptr;
-                invalidateDeviceLatencyReadModel(message);
-                stateModel_.markError(message);
-                publishState();
-                return audio::AudioDeviceBufferChangeResult{false, std::move(message)};
+        // Failures after callback reattachment must retire it again before rollback.
+        detachAudioCallback(true);
+        try {
+            const auto restoreError = deviceManager_.setAudioDeviceSetup(
+                configurationCheckpoint.setup, false);
+            auto* restored = deviceManager_.getCurrentAudioDevice();
+            deviceSampleRate_ = timeline::SampleRate{
+                restored != nullptr ? restored->getCurrentSampleRate() : 0.0};
+            const auto restoredSetup = deviceManager_.getAudioDeviceSetup();
+            std::string preparationError;
+            bool restoredConfiguration = restoreError.isEmpty() && restored != nullptr &&
+                restored->getCurrentBufferSizeSamples() > 0 &&
+                static_cast<std::size_t>(restored->getCurrentBufferSizeSamples()) ==
+                    configurationCheckpoint.bufferSize &&
+                deviceSampleRate_ == configurationCheckpoint.sampleRate &&
+                restored->getActiveInputChannels() ==
+                    configurationCheckpoint.activeInputChannels &&
+                restored->getActiveOutputChannels() ==
+                    configurationCheckpoint.activeOutputChannels &&
+                deviceManager_.getCurrentDeviceTypeObject() == configurationCheckpoint.deviceType &&
+                restoredSetup.inputDeviceName == configurationCheckpoint.setup.inputDeviceName &&
+                restoredSetup.outputDeviceName == configurationCheckpoint.setup.outputDeviceName &&
+                reprepareForCurrentDevice(preparationError) &&
+                realtimeEngine_.restoreTemporalCheckpoint(checkpoint);
+            if (restoredConfiguration && callbackWasRegistered) {
+                try {
+                    attachAudioCallback(true);
+                } catch (...) {
+                    message += "; previous audio callback could not be restored";
+                    clearMonitoringDemandForLoss();
+                    realtimeEngine_.deviceErrorPreservingTransport();
+                    certifiedDeviceSampleRate_ = {};
+                    certifiedDeviceBufferSize_ = 0;
+                    certifiedDevice_ = nullptr;
+                    invalidateDeviceLatencyReadModel(message);
+                    stateModel_.markError(message);
+                    invalidateLoopbackCalibration();
+                    publishState();
+                    return audio::AudioDeviceConfigurationChangeResult{false, std::move(message)};
+                }
             }
+            if (restoredConfiguration) {
+                refreshState();
+                restoredConfiguration = stateModel_.state().status == audio::AudioDeviceStatus::active;
+                if (restoredConfiguration) {
+                    deviceLatencyReadModel_.lastBufferChangeError = message;
+                    return audio::AudioDeviceConfigurationChangeResult{false, std::move(message), true};
+                }
+            }
+            if (!preparationError.empty()) message += "; rollback failed: " + preparationError;
+            else if (restoreError.isNotEmpty()) message += "; rollback failed: " + restoreError.toStdString();
+            else message += "; rollback failed";
+        } catch (const std::exception& error) {
+            message += "; rollback failed: ";
+            message += error.what();
+        } catch (...) {
+            message += "; rollback failed";
         }
-        if (restoredConfiguration) {
-            refreshState();
-            deviceLatencyReadModel_.lastBufferChangeError = message;
-            return audio::AudioDeviceBufferChangeResult{false, std::move(message)};
-        }
-        if (!preparationError.empty()) message += "; rollback failed: " + preparationError;
-        else if (restoreError.isNotEmpty()) message += "; rollback failed: " + restoreError.toStdString();
-        else message += "; rollback failed";
+        detachAudioCallback(true);
         clearMonitoringDemandForLoss();
         realtimeEngine_.deviceErrorPreservingTransport();
         certifiedDeviceSampleRate_ = {};
@@ -1933,33 +2181,58 @@ JuceAudioDeviceAdapter::setAudioBufferSize(std::size_t desiredFrames) {
         invalidateDeviceLatencyReadModel(message);
         stateModel_.markError(message);
         publishState();
-        return audio::AudioDeviceBufferChangeResult{false, std::move(message)};
+        invalidateLoopbackCalibration();
+        return audio::AudioDeviceConfigurationChangeResult{false, std::move(message)};
     };
 
-    auto candidate = configurationCheckpoint.setup;
-    candidate.bufferSize = requested;
-    const auto setupError = deviceManager_.setAudioDeviceSetup(candidate, false);
-    if (setupError.isNotEmpty())
-        return rollback("Audio buffer could not be configured: " + setupError.toStdString());
-    device = deviceManager_.getCurrentAudioDevice();
-    if (device == nullptr || device->getCurrentBufferSizeSamples() <= 0)
-        return rollback("Audio device did not report a valid buffer size");
-    deviceSampleRate_ = timeline::SampleRate{device->getCurrentSampleRate()};
-    std::string reprepareError;
-    if (!deviceSampleRate_.isValid() || !reprepareForCurrentDevice(reprepareError)) {
-        return rollback(reprepareError.empty()
-                            ? "Audio buffer configuration could not prepare Core"
-                            : std::move(reprepareError));
-    }
     try {
-        if (callbackWasRegistered) attachAudioCallback(true);
+        const auto setupError = deviceManager_.setAudioDeviceSetup(candidate, false);
+        if (setupError.isNotEmpty())
+            return rollback("Audio configuration could not be applied: " + setupError.toStdString());
+        device = deviceManager_.getCurrentAudioDevice();
+        if (device == nullptr || device->getCurrentBufferSizeSamples() <= 0)
+            return rollback("Audio device did not report a valid buffer size");
+        const auto actualSetup = deviceManager_.getAudioDeviceSetup();
+        if (actualSetup.inputDeviceName != candidate.inputDeviceName ||
+            actualSetup.outputDeviceName != candidate.outputDeviceName ||
+            device->getActiveOutputChannels().isZero() ||
+            (explicitSelection && device->getActiveInputChannels().isZero()))
+            return rollback("Audio device did not activate the selected input/output route");
+        deviceSampleRate_ = timeline::SampleRate{device->getCurrentSampleRate()};
+        std::string reprepareError;
+        if (!deviceSampleRate_.isValid() || !reprepareForCurrentDevice(reprepareError)) {
+            return rollback(reprepareError.empty()
+                                ? "Audio configuration could not prepare Core"
+                                : std::move(reprepareError));
+        }
+        try {
+            if (callbackWasRegistered) attachAudioCallback(true);
+        } catch (const std::exception& error) {
+            return rollback(std::string{"Audio callback could not be restored: "} + error.what());
+        } catch (...) {
+            return rollback("Audio callback could not be restored");
+        }
+        if (!callbackRegistered_ || !device->isPlaying() ||
+            realtimeEngine_.deviceState() != audio::DeviceProcessingState::operational)
+            return rollback("The selected audio configuration did not start an operational callback");
+        refreshState();
+        if (actualSetup.inputDeviceName != configurationCheckpoint.setup.inputDeviceName ||
+            actualSetup.outputDeviceName != configurationCheckpoint.setup.outputDeviceName ||
+            deviceSampleRate_ != configurationCheckpoint.sampleRate ||
+            static_cast<std::size_t>(device->getCurrentBufferSizeSamples()) != configurationCheckpoint.bufferSize)
+            invalidateLoopbackCalibration();
+        if (explicitSelection) {
+            explicitInputDeviceName_ = actualSetup.inputDeviceName.toStdString();
+            if (monitoringInputDemand_) monitoringInputChannels_ = activeFoundationInputChannels(*device);
+        }
+        return {true, {}};
     } catch (const std::exception& error) {
-        return rollback(std::string{"Audio callback could not be restored: "} + error.what());
+        monitoringInputChannels_ = previousMonitoringChannels;
+        return rollback(std::string{"Audio configuration failed: "} + error.what());
     } catch (...) {
-        return rollback("Audio callback could not be restored");
+        monitoringInputChannels_ = previousMonitoringChannels;
+        return rollback("Audio configuration failed");
     }
-    refreshState();
-    return {true, {}};
 }
 audio::RealtimeTransportSnapshot JuceAudioDeviceAdapter::transportSnapshot() const noexcept {
     return realtimeEngine_.transportSnapshot();
@@ -1997,6 +2270,9 @@ audio::RecordingPreflightResult JuceAudioDeviceAdapter::prepareRecording(
     if (deviceType == nullptr)
         return {{}, "No audio input device type is available"};
     const auto inputDeviceNames = deviceType->getDeviceNames(true);
+    if (!explicitInputDeviceName_.empty() &&
+        (!inputDeviceNames.contains(explicitInputDeviceName_) || previousSetup.inputDeviceName.toStdString() != explicitInputDeviceName_))
+        return {{}, "The explicitly selected recording input is unavailable; apply Audio Settings again"};
     const auto requestedInputChannels = std::max(
         channels, monitoringInputDemand_ ? std::max(1, monitoringInputChannels_) : 0);
     const auto inputSetup = detail::makeRecordingInputSetup(
@@ -2122,7 +2398,16 @@ audio::RecordingPreflightResult JuceAudioDeviceAdapter::prepareRecording(
         std::ostringstream name;
         name << "Recording " << std::setw(6) << std::setfill('0') << session;
         auto published = audioDirectory / (name.str() + ".wav");
-        while (std::filesystem::exists(published, filesystemError) && !filesystemError) {
+        // Reserve a free *name family*. The final no-replace publications
+        // still protect against a file appearing between Record and Stop.
+        const auto occupied = [&] {
+            for (const auto* suffix : {".wav", " Input 1.wav", " Input 2.wav"}) {
+                const auto entry = std::filesystem::symlink_status(audioDirectory / (name.str() + suffix));
+                if (entry.type() != std::filesystem::file_type::not_found) return true;
+            }
+            return false;
+        };
+        while (occupied()) {
             if (++nextRecordingSession_ == 0)
                 throw std::runtime_error("Recording session counter exhausted");
             name.str({});
@@ -2131,9 +2416,6 @@ audio::RecordingPreflightResult JuceAudioDeviceAdapter::prepareRecording(
                  << nextRecordingSession_;
             published = audioDirectory / (name.str() + ".wav");
         }
-        if (filesystemError)
-            throw std::filesystem::filesystem_error(
-                "inspect recording destination", published, filesystemError);
         std::filesystem::path temporary;
         for (;;) {
             if (nextRecordingTemporaryNonce_ == 0)
@@ -2403,6 +2685,83 @@ audio::RecordingFinalizationResult JuceAudioDeviceAdapter::finalizeRecording() {
     return result;
 }
 
+audio::PairedRecordingFiles JuceAudioDeviceAdapter::splitStereoTake(
+    audio::PreparedAudioFilePtr stereo) {
+    // All disk I/O occurs after Stop. The original verified stereo recording
+    // remains recoverable even if a channel cannot be published or adopted.
+    // The model commits neither lane until both mono readbacks are identical.
+    const auto fail = [](std::string message) {
+        return audio::PairedRecordingFiles{nullptr, nullptr, std::move(message) +
+            ". Stereo recording and any created files retained for recovery"};
+    };
+    const auto* take = dynamic_cast<const PreparedJuceAudioFile*>(stereo.get());
+    if (!take || !take->audio || take->audio->samples.getNumChannels() != 2 ||
+        !recordingPublishedIdentity_ || !pathHasIdentity(recordingPublishedPath_, *recordingPublishedIdentity_) ||
+        take->media.originalPath != recordingPublishedPath_.lexically_normal())
+        return fail("Dual mono requires the current verified stereo take");
+    const auto& samples = take->audio->samples;
+    const auto rate = take->audio->sourceSampleRate.hertz();
+    const auto frames = static_cast<std::size_t>(samples.getNumSamples());
+    constexpr files::PcmExportFormat format{false, 4};
+    if (!(rate > 0) || rate > std::numeric_limits<std::uint32_t>::max() || std::floor(rate) != rate ||
+        !format.fits(frames, 1, static_cast<std::uint32_t>(rate)))
+        return fail("Unsupported dual mono recording format");
+    const auto directory = recordingPublishedPath_.parent_path();
+    const auto stem = recordingPublishedPath_.stem().string();
+    std::array<std::filesystem::path, 2> paths;
+    std::array<FileIdentity, 2> identities;
+    std::array<audio::PreparedAudioFilePtr, 2> lanes;
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        paths[i] = directory / (stem + " Input " + std::to_string(i + 1) + ".wav");
+        if (std::filesystem::symlink_status(paths[i]).type() != std::filesystem::file_type::not_found)
+            return fail("A mono destination already exists");
+    }
+
+    const auto channelBytes = frames * sizeof(float);
+    // At peak we retain stereo + the first mono while the second mono
+    // exists as encoded bytes and decoded floats. Fail before publishing a
+    // sibling if both cannot fit the decoded audio budget.
+    const auto active = preparedBytes();
+    if (active > preparationMemoryBudgetBytes ||
+        channelBytes > (preparationMemoryBudgetBytes - active) / 5 ||
+        format.headerBytes() > preparationMemoryBudgetBytes - active - 5 * channelBytes)
+        return fail("Dual mono recording exceeds the 512 MiB audio preparation budget");
+    const char* storageError{};
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        const auto temporary = directory / ("." + paths[i].filename().string() + "." +
+            recordingRecoverySessionId_ + ".part.wav");
+        std::error_code error;
+        auto file = createExclusiveTemporaryFile(temporary, error);
+        if (!file) return fail("Cannot create mono temporary file");
+        identities[i] = file->identity;
+        constexpr std::size_t block = 8192;
+        PcmStreamWriter writer{std::move(*file), format, {}, static_cast<std::uint32_t>(rate),
+            1, static_cast<std::uint32_t>(channelBytes), block, &recordingIoFaults_, false, false, false};
+        const auto* channel = samples.getReadPointer(static_cast<int>(i));
+        for (std::size_t frame = 0; frame < frames; frame += block) {
+            const auto* position = channel + frame;
+            if (!writer.write({&position, 1, std::min(frames - frame, block)}))
+                return fail("Cannot write mono recording");
+        }
+        if (!writer.finalize() || !pathHasIdentity(temporary, identities[i]) ||
+            !files::publishRecordingNoReplace(temporary, paths[i], &recordingIoFaults_, storageError) ||
+            !pathHasIdentity(paths[i], identities[i]))
+            return fail("Cannot publish mono recording safely");
+        // Account for retained stereo PCM and any mono channel already decoded.
+        auto decoded = prepareWavForProject(paths[i], (2 + i) * channelBytes);
+        const auto* mono = dynamic_cast<const PreparedJuceAudioFile*>(decoded.prepared.get());
+        if (!mono || !mono->audio || mono->audio->samples.getNumChannels() != 1 ||
+            mono->audio->samples.getNumSamples() != samples.getNumSamples() ||
+            !std::equal(channel, channel + frames, mono->audio->samples.getReadPointer(0)))
+            return fail(decoded.errorMessage.empty() ? "Mono readback verification failed" : decoded.errorMessage);
+        lanes[i] = std::move(decoded.prepared);
+    }
+    if (!files::syncRecordingDirectory(directory, &recordingIoFaults_, storageError) ||
+        !pathHasIdentity(paths[0], identities[0]) || !pathHasIdentity(paths[1], identities[1]))
+        return fail("Cannot verify recorded mono files");
+    return {std::move(lanes[0]), std::move(lanes[1]), {}};
+}
+
 audio::RecordingCleanupResult JuceAudioDeviceAdapter::discardRecordingWithDiagnostics(
     bool removePublished, std::string primaryError) noexcept {
     audio::RecordingCleanupResult result;
@@ -2603,7 +2962,7 @@ void JuceAudioDeviceAdapter::finishRecordingServiceDiagnostics() noexcept {
 void JuceAudioDeviceAdapter::audioDeviceIOCallbackWithContext(
     const float* const* input, int inputChannels,
     float* const* output, int outputChannels, int frames,
-    const juce::AudioIODeviceCallbackContext&) noexcept {
+    const juce::AudioIODeviceCallbackContext& context) noexcept {
     const audio::ConstAudioBlockView inputBlock{
         input, static_cast<std::size_t>(std::max(0, inputChannels)),
         static_cast<std::size_t>(std::max(0, frames))};
@@ -2614,7 +2973,10 @@ void JuceAudioDeviceAdapter::audioDeviceIOCallbackWithContext(
         loopbackProbe_.processBlock(inputBlock, outputBlock);
         return;
     }
-    realtimeEngine_.processBlock(inputBlock, outputBlock, deviceSampleRate_);
+    // Copy the callback-scoped timestamp; never retain JUCE's pointer.
+    const auto hostTime = context.hostTimeNs != nullptr
+        ? std::optional<std::uint64_t>{*context.hostTimeNs} : std::nullopt;
+    realtimeEngine_.processBlock(inputBlock, outputBlock, deviceSampleRate_, hostTime);
 }
 
 void JuceAudioDeviceAdapter::audioDeviceAboutToStart(juce::AudioIODevice* device) noexcept {
@@ -2660,6 +3022,8 @@ void JuceAudioDeviceAdapter::changeListenerCallback(juce::ChangeBroadcaster* sou
 }
 
 void JuceAudioDeviceAdapter::closeDevice(bool publishClosedState) noexcept {
+    lastRoute_.reset();
+    reconnectPending_ = false;
     detachAudioCallback();
     if (changeListenerRegistered_) {
         deviceManager_.removeChangeListener(this);
@@ -2708,7 +3072,9 @@ void JuceAudioDeviceAdapter::refreshState() {
         publishState();
         return;
     }
+    rememberCertifiedRoute(*device);
     audio::AudioDeviceInfo info;
+    info.inputDeviceName = deviceManager_.getAudioDeviceSetup().inputDeviceName.toStdString();
     info.outputDeviceName = device->getName().toStdString();
     info.sampleRate = device->getCurrentSampleRate();
     info.bufferSizeFrames =
@@ -3003,7 +3369,7 @@ bool JuceAudioDeviceAdapter::reprepareForCurrentDevice(
     if ((project && !audio::processingPlanSupportsClock(project->processing->plan, format)) ||
         !certificate.installPreparedFormat(format) ||
         !certificate.restore({{checkpoint.clock.position.value, checkpoint.clock.phase}})) {
-        errorMessage = "Device configuration cannot preserve the exact temporal checkpoint";
+        errorMessage = "Audio configuration cannot preserve the current fractional position; return to the project origin before changing sample rate";
         return false;
     }
     // No fallible preparation below. Retire ALL raw views while both old owners

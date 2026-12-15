@@ -133,7 +133,52 @@ public:
     }
 };
 
+void regionGainTests() {
+    using Gain = commands::EditRegionGain;
+    using Mode = Gain::Mode;
+    Engine engine;
+    application::DawApplication app{engine,timeline::SampleRate{48000}};
+    auto ok = [&](commands::Command c) {
+        const auto result=app.handle(c);
+        if (result.status!=commands::CommandStatus::accepted) std::cerr<<result.message<<'\n';
+        check(result.status==commands::CommandStatus::accepted,"envelope operation");
+    };
+    ok(commands::AddAudioTrack{"Gain"});
+    ok(commands::ImportAudioToTrack{"test.wav",{1},{0}});
+    ok(Gain{{{1}},Mode::fadeIn,128});
+    const auto fade=engine.render(600);
+    app.synchroniseTransport();
+    check(fade[0]==0 && fade[128]>0 && std::abs(fade[64]*2-fade[128])<1.0e-6F,"linear fade in RT");
+    ok(commands::SplitClip{{1},{64}});
+    check(engine.render(600)==fade,"split inside fade preserves exact gain");
+    app.synchroniseTransport();
+    ok(commands::Undo{});
+    ok(commands::TrimClipLeft{{1},{32}});
+    ok(commands::TrimClipRight{{1},{256}});
+    const auto cropped=engine.render(600);
+    app.synchroniseTransport();
+    check(cropped[31]==0 && cropped[32]==fade[32] && cropped[255]==fade[255] &&
+          cropped[256]==0,"trim preserves source-aligned ramp at converted rate");
+    ok(commands::Undo{}); ok(commands::Undo{});
+    ok(Gain{{{1}},Mode::reset});
+    ok(commands::DuplicateClip{{1},{320}});
+    ok(Gain{{{3},{1}},Mode::crossfade});
+    const auto mixed=engine.render(1000);
+    app.synchroniseTransport();
+    check(mixed[319]>0 && std::abs(mixed[400]-mixed[319])<1.0e-6F,"overlapping correlated fades maintain unity");
+    ok(commands::Undo{});
+    check(std::abs(engine.render(1000)[400]-2*mixed[400])<1.0e-6F,"crossfade is atomic on undo");
+    app.synchroniseTransport();
+    ok(commands::Redo{});
+    check(engine.render(1000)==mixed,"redo restores both envelopes");
+    app.synchroniseTransport();
+    const auto token=app.history().currentStateToken();
+    check(app.handle(Gain{{{1}},Mode::fadeIn,10000}).status==commands::CommandStatus::rejected &&
+          app.handle(Gain{{{1}},Mode::ramp,0,1,std::numeric_limits<float>::quiet_NaN()}).status==commands::CommandStatus::rejected &&
+          app.history().currentStateToken()==token,"malformed gain rejected without history mutation");
+}
 void run() {
+    regionGainTests();
     Engine engine;
     application::DawApplication app{engine, timeline::SampleRate{48000}};
     commands::CommandDispatcher dispatch{app};

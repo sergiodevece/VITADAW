@@ -25,6 +25,11 @@ struct DuplicateClip { tracks::TrackId track; clips::AudioClip created; };
 struct DeleteClip { tracks::TrackId track; clips::AudioClip removed; };
 struct TempoEdit { std::optional<musical::TempoEvent> before, after; };
 struct SignatureEdit { std::optional<musical::TimeSignatureEvent> before, after; };
+struct AutomationEdit {
+    tracks::TrackId track;
+    std::optional<mixer::TrackAutomation> before, after;
+};
+struct MarkerEdit { timeline::Marker marker; bool remove{}; };
 struct LoopRangeEdit { std::optional<musical::MusicalLoopRange> before, after; };
 struct SplitClip { tracks::TrackId track; clips::AudioClip original, left, right; };
 using TrackHistoryStatePtr =
@@ -38,16 +43,21 @@ struct ReorderAudioTrack {
 struct MoveClips {
     std::vector<project::ProjectState::ClipHistoryState> before, after;
 };
+struct RegionGain : MoveClips {};
 struct DuplicateClips {
     std::vector<project::ProjectState::ClipHistoryState> created;
 };
 struct DeleteClips {
     std::vector<project::ProjectState::ClipHistoryState> removed;
 };
-struct RecordAudio {
+struct RecordedLane {
     tracks::TrackId track;
     media::AudioSource source;
     clips::AudioClip clip;
+};
+struct RecordAudio {
+    RecordedLane first;
+    std::shared_ptr<const RecordedLane> second;
 };
 
 // Model values only. No borrowed views or prepared/runtime ownership.
@@ -57,8 +67,8 @@ public:
                                  TrimClipLeft, TrimClipRight, DeleteClip,
                                  TempoEdit, SignatureEdit, LoopRangeEdit,
                                  AddAudioTrack, DeleteAudioTrack,
-                                 ReorderAudioTrack, MoveClips,
-                                 DuplicateClips, DeleteClips, RecordAudio>;
+                                 ReorderAudioTrack, MoveClips, RegionGain,
+                                 DuplicateClips, DeleteClips, RecordAudio, MarkerEdit, AutomationEdit>;
     Payload payload;
     [[nodiscard]] bool isMusical() const noexcept {
         return std::holds_alternative<TempoEdit>(payload) ||

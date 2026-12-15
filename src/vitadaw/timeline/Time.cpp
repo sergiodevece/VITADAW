@@ -1,4 +1,5 @@
 #include "vitadaw/timeline/Time.h"
+#include "vitadaw/timeline/Marker.h"
 #include "vitadaw/audio/TemporalInteger.h"
 
 #include <algorithm>
@@ -134,4 +135,27 @@ ProjectFrameDuration projectFramesForDeviceFrames(
             deviceSampleRate.hertz()};
 }
 
+} // namespace vitadaw::timeline
+
+namespace vitadaw::timeline {
+bool Marker::isValid() const noexcept {
+    if (!isSupportedProjectFramePosition(frame) || name.empty() || name.size() > 128 ||
+        name.find_first_not_of(' ') == std::string::npos) return false;
+
+    // Reject malformed UTF-8 before an editor can create an unsavable session.
+    for (std::size_t i = 0; i < name.size();) {
+        const auto first = static_cast<unsigned char>(name[i++]);
+        if (first < 0x20 || first == 0x7f) return false;
+        if (first < 0x80) continue;
+        if (first < 0xc2 || first > 0xf4) return false;
+        const auto extra = first < 0xe0 ? 1u : first < 0xf0 ? 2u : 3u;
+        if (extra > name.size() - i) return false;
+        const auto second = static_cast<unsigned char>(name[i]);
+        if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second > 0x9f) ||
+            (first == 0xf0 && second < 0x90) || (first == 0xf4 && second > 0x8f)) return false;
+        for (auto k = 0u; k < extra; ++k)
+            if ((name[i++] & 0xc0) != 0x80) return false;
+    }
+    return true;
+}
 } // namespace vitadaw::timeline

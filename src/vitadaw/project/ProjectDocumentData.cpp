@@ -1,5 +1,6 @@
 #include "vitadaw/project/ProjectState.h"
 #include "vitadaw/audio/PreparedProcessingPlan.h"
+#include "vitadaw/processors/AudioPro.h"
 #include "vitadaw/audio/PreparedTemporalContext.h"
 #include "vitadaw/processors/GainProcessor.h"
 #include <algorithm>
@@ -10,10 +11,16 @@
 namespace vitadaw::project {
 ProjectState::DocumentData ProjectState::documentData() const {
     return {settings_, tracks_, sources_, routing_.documentData(), nextTrackId_,
-        nextSourceId_, nextClipId_, nextProcessorId_, masterMix_, masterInserts_, musicalTime_, loopRange_};
+        nextSourceId_, nextClipId_, nextProcessorId_, masterMix_, masterInserts_, musicalTime_, loopRange_, markers_};
 }
 std::unique_ptr<ProjectState> ProjectState::fromDocumentData(DocumentData data) {
     using namespace audio;
+    if (data.markers.size() > timeline::maximumMarkers) return {};
+    std::int64_t lastMarker{-1};
+    for (const auto& marker : data.markers) {
+        if (!marker.isValid() || marker.frame.value <= lastMarker) return {};
+        lastMarker = marker.frame.value;
+    }
     if (!audio::prepareTemporalContext(data.musicalTime, data.loopRange,
             data.settings.sampleRate, data.settings.sampleRate, 0).success()) return {};
     if (!data.settings.sampleRate.isValid() || data.settings.name.size() > 4096 ||
@@ -35,8 +42,9 @@ std::unique_ptr<ProjectState> ProjectState::fromDocumentData(DocumentData data) 
     const auto chainValid = [&](const processors::InsertChain& chain) {
         if (chain.processors.size() > maximumPreparedProcessorsPerChain) return false;
         for (const auto& processor : chain.processors) {
-            if (!addId(processor.id, data.nextProcessorId, processors) ||
-                processor.type.identifier != processors::internalGainProcessorType ||
+            if (!addId(processor.id, data.nextProcessorId, processors)) return false;
+            if (processors::validAudioProState(processor)) continue;
+            if (processor.type.identifier != processors::internalGainProcessorType ||
                 !processor.serializedState.empty() || processor.parameters.size() != 1 ||
                 processor.parameters[0].id != processors::gainParameterId ||
                 !processors::GainProcessor::isValidGainDb(processor.parameters[0].value)) return false;
@@ -50,6 +58,7 @@ std::unique_ptr<ProjectState> ProjectState::fromDocumentData(DocumentData data) 
     for (const auto& track : data.tracks) {
         if (!addId(track.id, data.nextTrackId, tracks) || track.name.size() > 4096 ||
             !layoutValid(track.layout) || !track.mix.gain.isValid() || !track.mix.pan.isValid() ||
+            (track.automation && !track.automation->isValid()) ||
             track.clips.size() > maximumClipsPerTrack || !chainValid(track.inserts)) return {};
     }
     for (const auto& bus : data.routing.buses) {
@@ -96,7 +105,7 @@ std::unique_ptr<ProjectState> ProjectState::fromDocumentData(DocumentData data) 
     for (auto& track : data.tracks) {
         for (const auto& clip : track.clips) {
             const auto* source = result->findSource(clip.source);
-            if (!addId(clip.id, data.nextClipId, clips) || clips.size() > maximumClips || !source ||
+            if (!clip.envelope.valid(clip.duration.value) || !addId(clip.id, data.nextClipId, clips) || clips.size() > maximumClips || !source ||
                 !result->validateClip(track, *source, clip.projectStart, clip.duration, clip.sourceOffset)) return {};
         }
         result->sortTrackClips(track);
@@ -112,6 +121,7 @@ std::unique_ptr<ProjectState> ProjectState::fromDocumentData(DocumentData data) 
     result->masterMix_ = data.masterMix; result->masterInserts_ = std::move(data.masterInserts);
     result->musicalTime_ = std::move(data.musicalTime);
     result->loopRange_ = data.loopRange;
+    result->markers_ = std::move(data.markers);
     return result;
 }
 } // namespace vitadaw::project

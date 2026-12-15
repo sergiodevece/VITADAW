@@ -40,7 +40,7 @@ private:
     static constexpr int headerWidth = 144;
     static constexpr int toolbarHeight = 34;
     static constexpr int rulerHeight = 28;
-    static constexpr int laneHeight = 58;
+    int laneHeight{72};
     static constexpr int scrollBarThickness = 16;
 
     [[nodiscard]] juce::Rectangle<int> viewportBounds() const noexcept;
@@ -48,6 +48,8 @@ private:
     [[nodiscard]] juce::Rectangle<float> clipBounds(
         std::size_t trackIndex, const ui::timeline::ClipSnapshot&) const noexcept;
     [[nodiscard]] const ui::timeline::ClipSnapshot* selectedClip() const noexcept;
+    void showMarkers();
+    void addMarker();
     void updateScrollBars();
     void setZoom(double, double anchorX);
     void dispatch(std::optional<commands::Command>);
@@ -67,6 +69,10 @@ private:
     std::uint64_t waveformRevision_{};
     juce::ScrollBar horizontal_{false};
     juce::ScrollBar vertical_{true};
+    juce::TextButton markers_{"Markers"}, addMarker_{"+"};
+    juce::TextEditor markerName_;
+    juce::TextButton gain_{"Fades / Gain"};
+    juce::TextButton shorter_{"H-"}, taller_{"H+"};
     juce::TextButton zoomOut_{"-"}, zoomIn_{"+"};
     juce::TextButton split_{"Split @ Playhead"}, duplicate_{"Duplicate"}, delete_{"Delete"};
     juce::ToggleButton snap_{"Snap: Beat"};

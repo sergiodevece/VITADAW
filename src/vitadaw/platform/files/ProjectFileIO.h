@@ -20,6 +20,10 @@ public:
     virtual ~IProjectFileIO() = default;
     virtual ReadResult read(const std::filesystem::path&, std::size_t maximumBytes) = 0;
     virtual persistence::PersistenceResult replace(const std::filesystem::path&, std::string_view bytes) = 0;
+    // A read-then-replace fallback would silently overwrite a racing writer.
+    virtual persistence::PersistenceResult createExclusive(const std::filesystem::path&, std::string_view) {
+        return {persistence::PersistenceCode::unsupportedBackend, persistence::PersistencePhase::replace};
+    }
 };
 // Test faults exercise the production file protocol at its actual phase boundaries.
 class NativeProjectFileIO final : public IProjectFileIO {
@@ -28,7 +32,9 @@ public:
         : fault_(fault) {}
     ReadResult read(const std::filesystem::path&, std::size_t maximumBytes) override;
     persistence::PersistenceResult replace(const std::filesystem::path&, std::string_view bytes) override;
+    persistence::PersistenceResult createExclusive(const std::filesystem::path&, std::string_view bytes) override;
 private:
+    persistence::PersistenceResult publish(const std::filesystem::path&, std::string_view, bool exclusive);
     persistence::PersistencePhase fault_;
 };
 [[nodiscard]] IProjectFileIO& nativeProjectFileIO();

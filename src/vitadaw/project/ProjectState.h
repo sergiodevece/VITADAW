@@ -5,6 +5,7 @@
 #include "vitadaw/routing/RoutingState.h"
 #include "vitadaw/processors/InsertTarget.h"
 #include "vitadaw/musical/MusicalTime.h"
+#include "vitadaw/timeline/Marker.h"
 
 #include <cstddef>
 #include <filesystem>
@@ -42,6 +43,7 @@ public:
         processors::InsertChain masterInserts;
         musical::MusicalTimeMap musicalTime;
         std::optional<musical::MusicalLoopRange> loopRange;
+        std::vector<timeline::Marker> markers;
     };
     [[nodiscard]] DocumentData documentData() const;
     // Validates a complete detached model. IDs/counters are adopted, never generated.
@@ -132,6 +134,9 @@ public:
     [[nodiscard]] tracks::TrackId addAudioTrack(
         std::string name,
         media::AudioChannelLayout layout = media::AudioChannelLayout::mono);
+    // Shares source media. Track, clips, processor instances and sends get
+    // fresh monotonic IDs. Returns an invalid ID on a missing track or limit.
+    [[nodiscard]] tracks::TrackId duplicateAudioTrack(tracks::TrackId source);
     [[nodiscard]] std::optional<TrackHistoryState> captureTrackHistoryState(
         tracks::TrackId track) const;
     [[nodiscard]] std::optional<TrackHistoryState> removeAudioTrack(
@@ -232,6 +237,7 @@ public:
         timeline::ProjectFramePosition projectEnd) noexcept;
     [[nodiscard]] bool removeSource(media::SourceId source) noexcept;
     [[nodiscard]] timeline::ProjectFrameCount projectContentDuration() const noexcept;
+    [[nodiscard]] const std::vector<timeline::Marker>& markers() const noexcept { return markers_; }
     void swap(ProjectState& other) noexcept;
     [[nodiscard]] const musical::MusicalTimeMap& musicalTime() const noexcept { return musicalTime_; }
     [[nodiscard]] const std::optional<musical::MusicalLoopRange>& loopRange() const noexcept { return loopRange_; }
@@ -283,6 +289,7 @@ private:
     ProjectSettings settings_;
     musical::MusicalTimeMap musicalTime_;
     std::optional<musical::MusicalLoopRange> loopRange_;
+    std::vector<timeline::Marker> markers_;
     std::vector<tracks::AudioTrack> tracks_;
     std::vector<media::AudioSource> sources_;
     routing::RoutingState routing_;

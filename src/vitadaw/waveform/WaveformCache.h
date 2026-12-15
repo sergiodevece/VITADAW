@@ -64,6 +64,7 @@ public:
         media::SourceId, std::shared_ptr<const PreparedWaveformData>);
     [[nodiscard]] std::shared_ptr<const PreparedWaveformData> find(
         media::SourceId) const noexcept;
+    void erase(media::SourceId) noexcept;
     void markError(media::SourceId, std::string diagnostic);
     [[nodiscard]] State state(media::SourceId) const noexcept;
     [[nodiscard]] std::string_view diagnostic(media::SourceId) const noexcept;

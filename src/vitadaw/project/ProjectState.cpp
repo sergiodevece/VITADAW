@@ -1,5 +1,7 @@
 #include "vitadaw/project/ProjectState.h"
 
+#include "vitadaw/processors/AudioPro.h"
+#include "vitadaw/audio/PreparedProcessingPlan.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -77,6 +79,57 @@ tracks::TrackId ProjectState::addAudioTrack(
         throw;
     }
     ++nextTrackId_.value;
+    return id;
+}
+
+tracks::TrackId ProjectState::duplicateAudioTrack(tracks::TrackId source) {
+    auto copy = captureTrackHistoryState(source);
+    if (!copy || tracks_.size() >= maximumTracks) return {};
+    auto& track = copy->track;
+    auto& inserts = track.inserts.processors;
+    std::size_t clips = track.clips.size();
+    std::size_t processors = inserts.size() + masterInserts_.processors.size();
+    for (const auto& current : tracks_) {
+        clips += current.clips.size();
+        processors += current.inserts.processors.size();
+    }
+    for (const auto& bus : routing_.buses()) processors += bus.inserts.processors.size();
+    const auto room = [](auto id, std::size_t count) {
+        return id.isValid() && count <= std::numeric_limits<std::uint64_t>::max() - id.value;
+    };
+    if (clips > maximumClips || processors > audio::maximumPreparedProcessors ||
+        routing_.sends_.size() + copy->sends.size() > audio::maximumPreparedSends ||
+        !room(nextTrackId_, 1) || !room(nextClipId_, track.clips.size()) ||
+        !room(nextProcessorId_, inserts.size()) || !room(routing_.nextSendId_, copy->sends.size()))
+        return {};
+
+    const auto id = nextTrackId_;
+    track.id = id;
+    // Do not truncate a multibyte name in the middle of a code point.
+    if (track.name.empty() || track.name.size() > 4096 - 5)
+        track.name = "Audio " + std::to_string(id.value);
+    track.name += " copy";
+    auto clipId = nextClipId_;
+    auto processorId = nextProcessorId_;
+    auto sendId = routing_.nextSendId_;
+    for (auto& clip : track.clips) clip.id.value = clipId.value++;
+    for (auto& processor : inserts) processor.id.value = processorId.value++;
+    for (auto& send : copy->sends) {
+        send.route.id.value = sendId.value++;
+        send.route.source = id;
+    }
+    // Reserve all fallible storage before insertion. Routes and sends keep
+    // their identity order even when the visible track order is different.
+    tracks_.reserve(tracks_.size() + 1);
+    routing_.trackRoutes_.reserve(routing_.trackRoutes_.size() + 1);
+    routing_.sends_.reserve(routing_.sends_.size() + copy->sends.size());
+    tracks_.insert(tracks_.begin() + static_cast<std::ptrdiff_t>(copy->trackIndex + 1), std::move(track));
+    routing_.trackRoutes_.push_back({id, copy->route.destination});
+    for (auto& send : copy->sends) routing_.sends_.push_back(std::move(send.route));
+    ++nextTrackId_.value;
+    nextClipId_ = clipId;
+    nextProcessorId_ = processorId;
+    routing_.nextSendId_ = sendId;
     return id;
 }
 
@@ -413,6 +466,9 @@ processors::ProcessorInstanceId ProjectState::addProcessor(
     state.type = std::move(type);
     if (state.type.identifier == processors::internalGainProcessorType) {
         state.parameters.push_back({processors::gainParameterId, 0.0F});
+    } else {
+        for (const auto& param : processors::audioProParameters(state.type.identifier))
+            state.parameters.push_back({param.id, param.initial});
     }
     chain->processors.push_back(std::move(state));
     ++nextProcessorId_.value;
@@ -485,6 +541,8 @@ bool ProjectState::setProcessorParameter(
         [processor](const auto& candidate) {
             return candidate.id == processor;
         });
+    if (!processors::audioProParameters(found->type.identifier).empty() &&
+        !processors::validAudioProParameter(found->type.identifier, parameter, value)) return false;
     const auto parameterFound = std::find_if(
         found->parameters.begin(), found->parameters.end(),
         [parameter](const auto& candidate) {
@@ -944,7 +1002,7 @@ ProjectState::ClipEditResult ProjectState::duplicateClip(
     }
     const auto created = nextClipId_;
     const clips::AudioClip duplicate{created, found->source, projectStart,
-                                     found->duration, found->sourceOffset};
+                                     found->duration, found->sourceOffset, found->envelope};
     track->clips.push_back(duplicate);
     sortTrackClips(*track);
     ++nextClipId_.value;
@@ -999,7 +1057,9 @@ ProjectState::ClipEditResult ProjectState::splitClip(
     }
     const auto created = nextClipId_;
     track->clips.push_back({created, original.source, splitPosition,
-                            {rightDuration}, rightOffset});
+                            {rightDuration}, rightOffset, original.envelope});
+    if (original.envelope.length > 0)
+        track->clips.back().envelope.offset += leftDuration;
     auto* originalTrack = findTrackContainingClip(clip);
     const auto originalAgain = std::find_if(
         originalTrack->clips.begin(), originalTrack->clips.end(),
@@ -1047,6 +1107,7 @@ ProjectState::ClipEditResult ProjectState::trimClipLeft(
     }
     found->projectStart = projectStart;
     found->sourceOffset = nextOffset;
+    if (found->envelope.length > 0) found->envelope.offset += delta;
     found->duration = nextDuration;
     sortTrackClips(*track);
     return {ClipEditStatus::success, clip, {}};
@@ -1094,6 +1155,7 @@ bool ProjectState::restoreHistoryClip(tracks::TrackId id,
     if (!clip.id.isValid() || clip.id.value >= nextClipId_.value ||
         findClip(clip.id) || !track || !source || total >= maximumClips ||
         track->clips.size() >= maximumClipsPerTrack ||
+        !clip.envelope.valid(clip.duration.value) ||
         !validateClip(*track, *source, clip.projectStart, clip.duration, clip.sourceOffset))
         return false;
     track->clips.push_back(clip);
@@ -1109,6 +1171,7 @@ bool ProjectState::restoreHistoryTrack(const TrackHistoryState& state) {
         state.route.track != state.track.id ||
         !state.route.destination.isValid() ||
         state.track.clips.size() > maximumClipsPerTrack ||
+        (state.track.automation && !state.track.automation->isValid()) ||
         (state.track.layout != media::AudioChannelLayout::mono &&
          state.track.layout != media::AudioChannelLayout::stereo)) {
         return false;
@@ -1124,7 +1187,8 @@ bool ProjectState::restoreHistoryTrack(const TrackHistoryState& state) {
         const auto* source = findSource(clip.source);
         if (!clip.id.isValid() || clip.id.value >= nextClipId_.value ||
             findClip(clip.id) != nullptr || source == nullptr ||
-            !validateClip(state.track, *source, clip.projectStart,
+            !clip.envelope.valid(clip.duration.value) ||
+        !validateClip(state.track, *source, clip.projectStart,
                           clip.duration, clip.sourceOffset)) {
             return false;
         }
@@ -1167,7 +1231,7 @@ bool ProjectState::transferHistoryClip(
     tracks::TrackId toTrack, const clips::AudioClip& after) {
     if (before.id != after.id || before.source != after.source ||
         before.duration != after.duration ||
-        before.sourceOffset != after.sourceOffset) {
+        before.sourceOffset != after.sourceOffset || before.envelope != after.envelope) {
         return false;
     }
     auto* sourceTrack = findTrackMutable(fromTrack);
@@ -1208,6 +1272,7 @@ bool ProjectState::replaceHistoryClip(tracks::TrackId id,
     auto* track = findTrackMutable(id);
     const auto* source = findSource(clip.source);
     if (!track || !source ||
+        !clip.envelope.valid(clip.duration.value) ||
         !validateClip(*track, *source, clip.projectStart, clip.duration, clip.sourceOffset))
         return false;
     const auto found = std::find_if(track->clips.begin(), track->clips.end(),
@@ -1253,7 +1318,8 @@ bool ProjectState::restoreHistoryClips(
         const auto* source = findSource(state.clip.source);
         if (!state.clip.id.isValid() || state.clip.id.value >= nextClipId_.value ||
             findClip(state.clip.id) != nullptr || track == nullptr || source == nullptr ||
-            !validateClip(*track, *source, state.clip.projectStart,
+            !state.clip.envelope.valid(state.clip.duration.value) ||
+        !validateClip(*track, *source, state.clip.projectStart,
                           state.clip.duration, state.clip.sourceOffset)) {
             return false;
         }
@@ -1324,6 +1390,7 @@ bool ProjectState::replaceHistoryClips(
         const auto* target = findTrack(after.track);
         const auto* source = findSource(after.clip.source);
         if (before.track != after.track || before.clip.id != after.clip.id ||
+            !after.clip.envelope.valid(after.clip.duration.value) ||
             before.clip.source != after.clip.source ||
             before.clip.duration != after.clip.duration ||
             before.clip.sourceOffset != after.clip.sourceOffset ||
@@ -1375,6 +1442,7 @@ bool ProjectState::restoreHistoryRecording(
         clip.id.value >= nextClipId_.value || findSource(source.id) != nullptr ||
         findClip(clip.id) != nullptr || sources_.size() >= maximumSources ||
         track->clips.size() >= maximumClipsPerTrack ||
+        !clip.envelope.valid(clip.duration.value) ||
         !validateClip(*track, source, clip.projectStart, clip.duration,
                       clip.sourceOffset)) {
         return false;
@@ -1418,6 +1486,7 @@ void ProjectState::swap(ProjectState& other) noexcept {
     swap(settings_, other.settings_);
     swap(musicalTime_, other.musicalTime_);
     swap(loopRange_, other.loopRange_);
+    swap(markers_, other.markers_);
     tracks_.swap(other.tracks_);
     sources_.swap(other.sources_);
     swap(routing_, other.routing_);

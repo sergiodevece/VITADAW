@@ -1,5 +1,6 @@
 #include "vitadaw/application/DawApplication.h"
 #include "vitadaw/processors/GainProcessor.h"
+#include "vitadaw/processors/AudioPro.h"
 
 #include <exception>
 #include <algorithm>
@@ -109,6 +110,8 @@ const char* recordingFailureMessage(audio::RecordingFailure failure) noexcept {
         return "Recording cancelled during application shutdown";
     case Failure::deviceStalled:
         return "Recording stopped because the audio device stopped delivering audio";
+    case Failure::timingDiscontinuity:
+        return "Recording stopped because the audio input timing was discontinuous";
     case Failure::none:
         return "Recording failed";
     }
@@ -190,15 +193,33 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                 if (transport_.playback != transport::PlaybackState::stopped)
                     return {CommandStatus::rejected, "Stop before changing record arm",
                             CommandError::transportMustBeStopped};
+                if (value.secondary) {
+                    if (!value.armed) {
+                        if (session_.secondArmedTrack == value.track) session_.secondArmedTrack.reset();
+                        return {CommandStatus::accepted, "Input 2 disarmed"};
+                    }
+                    const auto* first = session_.armedTrack
+                        ? session_.project.findTrack(*session_.armedTrack) : nullptr;
+                    const auto* second = session_.project.findTrack(value.track);
+                    if (!first || !second || first == second ||
+                        first->layout != media::AudioChannelLayout::mono ||
+                        second->layout != media::AudioChannelLayout::mono)
+                        return {CommandStatus::rejected, "Arm two different mono tracks for inputs 1 and 2",
+                                CommandError::layoutMismatch};
+                    session_.secondArmedTrack = value.track;
+                    return {CommandStatus::accepted, "Inputs 1 and 2 armed on separate mono tracks"};
+                }
                 if (value.armed) {
                     if (session_.project.findTrack(value.track) == nullptr)
                         return {CommandStatus::rejected, "Audio track not found",
                                 CommandError::trackNotFound};
+                    session_.secondArmedTrack.reset();
                     session_.armedTrack = value.track;
                     return {CommandStatus::accepted, "Track armed"};
                 }
-                if (session_.armedTrack && *session_.armedTrack == value.track)
-                    session_.armedTrack.reset();
+                if (session_.armedTrack == value.track) session_.armedTrack.reset();
+                if (!session_.armedTrack || session_.secondArmedTrack == value.track)
+                    session_.secondArmedTrack.reset();
                 return {CommandStatus::accepted, "Track disarmed"};
             } else if constexpr (std::is_same_v<T, Record>) {
                 // Record is the serialized toggle authority. A second Record
@@ -228,7 +249,10 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                 if (transport_.playback != transport::PlaybackState::stopped)
                     return {CommandStatus::rejected, "Record requires Stopped",
                             CommandError::transportMustBeStopped};
-                if (session_.loopEnabled)
+                // Preparing physical inputs may cancel queued commands when
+                // detaching the callback. Reject an already queued Loop before
+                // opening files, even if the UI timer has not observed it yet.
+                if (session_.loopEnabled || audioEngine_.projectedTransportSnapshot().loopEnabled)
                     return {CommandStatus::rejected, "Disable Loop before recording",
                             CommandError::invalidState};
                 if (!session_.armedTrack)
@@ -239,12 +263,50 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                             CommandError::invalidState};
                 const auto* track = session_.project.findTrack(*session_.armedTrack);
                 if (track == nullptr) {
-                    session_.armedTrack.reset();
+                    session_.reconcileArming();
                     return {CommandStatus::rejected, "Armed audio track no longer exists",
                             CommandError::trackNotFound};
                 }
+                auto captureLayout = track->layout;
+                if (session_.secondArmedTrack) {
+                    const auto* second = session_.project.findTrack(*session_.secondArmedTrack);
+                    if (!second || second == track || track->layout != media::AudioChannelLayout::mono ||
+                        second->layout != media::AudioChannelLayout::mono)
+                        return {CommandStatus::rejected, "The armed audio pair is no longer available",
+                                CommandError::layoutMismatch};
+                    captureLayout = media::AudioChannelLayout::stereo;
+                }
+                std::optional<PunchRange> punch;
+                if (value.punchRange) {
+                    if (!preparedLoopView_ || !session_.project.loopRange() ||
+                        preparedLoopView_->musical() != *session_.project.loopRange())
+                        return {CommandStatus::rejected, "Apply a locator range before recording a punch",
+                                CommandError::invalidState};
+                    // Integer project samples belonging to [in, out) are
+                    // [ceil(in), ceil(out)). Never round an absolute double.
+                    const auto boundary = [](audio::DspFramePosition point) {
+                        const auto exact = audio::exact::floorPosition(point.exactPosition());
+                        return timeline::ProjectFramePosition{exact.frame +
+                            (audio::exact::zero(audio::exact::wide(exact.remainder)) ? 0 : 1)};
+                    };
+                    punch = PunchRange{boundary(preparedLoopView_->exactStart()),
+                                       boundary(preparedLoopView_->exactEnd())};
+                    if (punch->in.value >= punch->out.value ||
+                        !timeline::isSupportedProjectFramePosition(punch->in) ||
+                        !timeline::isSupportedProjectFramePosition(punch->out) ||
+                        transport_.position.value > punch->in.value)
+                        return {CommandStatus::rejected, "Start at or before punch-in",
+                                CommandError::invalidState};
+                    for (auto target : {session_.armedTrack, session_.secondArmedTrack}) {
+                        if (target && !session_.project.clipsIntersectingRange(*target, punch->in, punch->out).empty())
+                            return {CommandStatus::rejected, "Punch needs an empty range on each armed track",
+                                    CommandError::invalidState};
+                    }
+                }
+                std::string recordingStatus = punch
+                    ? "Punch recording. Stop after the end locator." : "Recording";
                 auto preparation = audioEngine_.prepareRecording(
-                    {*session_.armedTrack, track->layout, session_.projectFilePath,
+                    {*session_.armedTrack, captureLayout, session_.projectFilePath,
                      session_.project.sampleRate(), manualRecordingOffset_});
                 if (!preparation.success()) {
                     recordingPhase_ = audio::RecordingPhase::failed;
@@ -264,6 +326,7 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                     return {CommandStatus::rejected, recordingError_,
                             CommandError::transportUnavailable};
                 }
+                activePunch_ = punch;
                 activeRecording_ = preparation.request;
                 recordingPhase_ = audio::RecordingPhase::capturing;
                 recordingError_ = std::move(preparation.warningMessage);
@@ -271,12 +334,59 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                 transport_.playback = request.projectedPlayback;
                 transport_.position = request.projectedPosition;
                 return {CommandStatus::accepted,
-                        recordingError_.empty() ? "Recording" : recordingError_};
+                        recordingError_.empty() ? std::move(recordingStatus) : recordingError_};
             } else if constexpr (std::is_same_v<T, CancelRecording>) {
                 if (!recordingBusy() || !audioEngine_.tryCancelRecording())
                     return {CommandStatus::rejected, "No active recording to cancel",
                             CommandError::invalidState};
                 return {CommandStatus::accepted, "Recording cancellation scheduled"};
+            } else if constexpr (std::is_same_v<T, SetTrackAutomation>) {
+                if (transport_.playback != transport::PlaybackState::stopped)
+                    return {CommandStatus::rejected, "Stop before editing automation",
+                            CommandError::transportMustBeStopped};
+                const auto* track = session_.project.findTrack(value.track);
+                if (!track)
+                    return {CommandStatus::rejected, "Select a track", CommandError::trackNotFound};
+                std::optional<mixer::TrackAutomation> next;
+                if (!value.clear) {
+                    if (!preparedLoopView_ || !value.gain.isValid() || !value.pan.isValid())
+                        return {CommandStatus::rejected, "Apply a locator range and select valid gain and pan",
+                                CommandError::validationFailed};
+                    const auto end = audio::exact::floorPosition(preparedLoopView_->exactEnd().exactPosition());
+                    next = mixer::TrackAutomation{{end.frame + (audio::exact::zero(
+                        audio::exact::wide(end.remainder)) ? 0 : 1)}, value.gain, value.pan};
+                }
+                if (next == track->automation)
+                    return {CommandStatus::accepted, "Track automation unchanged"};
+                history::UndoableOperation operation{history::AutomationEdit{value.track, track->automation, next}};
+                auto candidate = session_.project;
+                if (!operation.apply(candidate, true))
+                    return {CommandStatus::rejected, "Invalid automation", CommandError::validationFailed};
+                auto pending = session_.history.stage(std::move(operation));
+                if (!pending)
+                    return {CommandStatus::rejected, "History capacity exceeded", CommandError::historyCapacityExceeded};
+                return commitStructuralProject(std::move(candidate),
+                    value.clear ? "Track automation cleared" : "Track automation applied", &*pending);
+            } else if constexpr (std::is_same_v<T, EditMarker>) {
+                if (transport_.playback != transport::PlaybackState::stopped)
+                    return {CommandStatus::rejected, "Stop before changing markers",
+                            CommandError::transportMustBeStopped};
+                if (!value.remove && session_.project.markers().size() >= timeline::maximumMarkers)
+                    return {CommandStatus::rejected, "Marker limit reached", CommandError::capacityExceeded};
+                auto candidate = session_.project;
+                history::UndoableOperation operation{history::MarkerEdit{value.marker, value.remove}};
+                if (!operation.apply(candidate, true))
+                    return {CommandStatus::rejected, "Invalid marker, occupied frame or stale selection",
+                            CommandError::validationFailed};
+                auto pending = session_.history.stage(std::move(operation));
+                if (!pending)
+                    return {CommandStatus::rejected, "History capacity exceeded",
+                            CommandError::historyCapacityExceeded};
+                CommandResult result{CommandStatus::accepted, value.remove ? "Marker deleted" : "Marker added"};
+                // No prepared DSP, transport or tempo state depends on markers.
+                session_.project.swap(candidate);
+                session_.history.commit(std::move(*pending));
+                return result;
             } else if constexpr (commands::isMusicalCommand<T>) {
                 return musicalCommand(command);
             } else if constexpr (std::is_same_v<T, SaveProject> || std::is_same_v<T, SaveProjectAs> ||
@@ -326,7 +436,15 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                         value.layout != media::AudioChannelLayout::stereo)
                         return {CommandStatus::rejected, "Invalid audio track layout",
                                 CommandError::layoutMismatch};
-                    const auto id = candidate.addAudioTrack(value.name, value.layout);
+                    if (value.duplicateSource && !candidate.findTrack(*value.duplicateSource))
+                        return {CommandStatus::rejected, "Select a track to duplicate",
+                                CommandError::trackNotFound};
+                    const auto id = value.duplicateSource
+                        ? candidate.duplicateAudioTrack(*value.duplicateSource)
+                        : candidate.addAudioTrack(value.name, value.layout);
+                    if (!id.isValid())
+                        return {CommandStatus::rejected, "Track copy exceeds project capacity",
+                                CommandError::capacityExceeded};
                     state = candidate.captureTrackHistoryState(id);
                 } else {
                     if (session_.project.findTrack(value.track) == nullptr)
@@ -353,11 +471,63 @@ commands::CommandResult DawApplication::handle(const commands::Command& command)
                     std::is_same_v<T, AddAudioTrack> ? "Audio track added"
                                                      : "Audio track deleted",
                     &*pending);
-                if (result.status == CommandStatus::accepted &&
-                    session_.armedTrack &&
-                    session_.project.findTrack(*session_.armedTrack) == nullptr)
-                    session_.armedTrack.reset();
+                if (result.status == CommandStatus::accepted) session_.reconcileArming();
                 return result;
+            } else if constexpr (std::is_same_v<T, EditRegionGain>) {
+                if (transport_.playback != transport::PlaybackState::stopped)
+                    return {CommandStatus::rejected, "Stop before changing fades",CommandError::transportMustBeStopped};
+                using Mode = EditRegionGain::Mode;
+                const bool pair = value.mode == Mode::crossfade;
+                if (value.clips.size() != (pair ? 2u : 1u))
+                    return {CommandStatus::rejected, pair ? "Select two overlapping regions" : "Select one region"};
+                history::RegionGain edit;
+                for (auto id : value.clips) {
+                    const auto* clip = session_.project.findClip(id);
+                    if (!clip) return {CommandStatus::rejected, "Region missing", CommandError::clipNotFound};
+                    edit.before.push_back({session_.project.trackContainingClip(id),*clip});
+                }
+                if (pair && edit.before[0].clip.projectStart.value > edit.before[1].clip.projectStart.value)
+                    std::swap(edit.before[0],edit.before[1]);
+                edit.after = edit.before;
+                auto& a = edit.after.front().clip;
+                auto& b = edit.after.back().clip;
+                auto& e = a.envelope;
+                if (value.mode == Mode::reset) e = {};
+                else if (pair) {
+                    const auto distance = b.projectStart.value - a.projectStart.value;
+                    const auto overlap = a.duration.value - static_cast<double>(distance);
+                    if (distance <= 0 || overlap <= 0 || overlap >= b.duration.value)
+                        return {CommandStatus::rejected, "Regions need a partial overlap"};
+                    auto& f = b.envelope;
+                    // Replacing a cropped envelope would alter the opposite edge.
+                    if ((e.length && (e.offset || e.length != a.duration.value)) ||
+                        (f.length && (f.offset || f.length != b.duration.value)))
+                        return {CommandStatus::rejected, "Reset cropped envelopes before crossfading"};
+                    e.length = a.duration.value;
+                    e.fadeOut = overlap;
+                    f.length = b.duration.value;
+                    f.fadeIn = overlap;
+                } else {
+                    if (e.length && (e.offset || e.length != a.duration.value))
+                        return {CommandStatus::rejected, "Reset cropped envelope before editing"};
+                    e.length = a.duration.value;
+                    if (value.mode == Mode::ramp) {
+                        e.startGain=value.startGain;
+                        e.endGain=value.endGain;
+                    } else if (!(value.frames>0))
+                        return {CommandStatus::rejected, "Invalid fade length"};
+                    else if (value.mode == Mode::fadeIn) e.fadeIn=value.frames;
+                    else if (value.mode == Mode::fadeOut) e.fadeOut=value.frames;
+                    else return {CommandStatus::rejected, "Invalid envelope"};
+                }
+                if (edit.before == edit.after) return {CommandStatus::accepted, "Envelope unchanged"};
+                auto candidate = session_.project;
+                history::UndoableOperation operation{std::move(edit)};
+                if (!operation.apply(candidate,true))
+                    return {CommandStatus::rejected,"Check fade lengths and gain limits",CommandError::validationFailed};
+                auto pending = session_.history.stage(std::move(operation));
+                if (!pending) return {CommandStatus::rejected,"History capacity exceeded",CommandError::historyCapacityExceeded};
+                return commitStructuralProject(std::move(candidate),"Region gain committed",&*pending);
             } else if constexpr (std::is_same_v<T, MoveClips> ||
                                  std::is_same_v<T, DeleteClips> ||
                                  std::is_same_v<T, DuplicateClips>) {
@@ -506,23 +676,31 @@ commands::CommandResult DawApplication::traverseHistory(bool forward) {
     const auto expectedToken = forward ? entry->beforeStateToken : entry->afterStateToken;
     if (session_.history.currentStateToken() != expectedToken)
         return {CommandStatus::rejected, "History state diverged", CommandError::historyInvalid};
-    if (forward) {
-        if (const auto* recording =
-                std::get_if<history::RecordAudio>(&entry->operation.payload)) {
-            return redoRecordedAudio(*recording);
-        }
+    std::array<media::SourceId, 2> retired{};
+    if (const auto* recording = std::get_if<history::RecordAudio>(&entry->operation.payload)) {
+        if (forward) return redoRecordedAudio(*recording);
+        retired[0] = recording->first.source.id;
+        if (recording->second) retired[1] = recording->second->source.id;
     }
     auto candidate = session_.project;
     if (!entry->operation.apply(candidate, forward))
         return {CommandStatus::rejected, "History entities diverged", CommandError::historyInvalid};
+    if (std::holds_alternative<history::MarkerEdit>(entry->operation.payload)) {
+        CommandResult result{CommandStatus::accepted, forward ? "Marker redone" : "Marker undone"};
+        session_.project.swap(candidate);
+        if (forward) session_.history.commitRedo();
+        else session_.history.commitUndo();
+        return result;
+    }
     if (entry->operation.isMusical())
         return commitMusicalProject(std::move(candidate), nullptr, forward ? 1 : -1);
     auto result = commitStructuralProject(
         std::move(candidate), forward ? "Redo committed" : "Undo committed",
         nullptr, forward ? 1 : -1);
-    if (result.status == CommandStatus::accepted && session_.armedTrack &&
-        session_.project.findTrack(*session_.armedTrack) == nullptr)
-        session_.armedTrack.reset();
+    if (result.status == CommandStatus::accepted) {
+        session_.reconcileArming();
+        for (auto id : retired) if (id.isValid()) session_.waveforms.erase(id);
+    }
     return result;
 }
 
@@ -691,7 +869,7 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                     candidate.emplace(session_.project);
                     tracks::TrackId target;
                     if constexpr (std::is_same_v<T, commands::ImportAudioFile>) {
-                        if (candidate->tracks().empty()) {
+                        if (candidate->tracks().empty() || value.newTrack) {
                             auto name = value.file.stem().string();
                             if (name.empty()) name = "Audio Track";
                             target = candidate->addAudioTrack(std::move(name), layout);
@@ -944,6 +1122,18 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                 requestedMonitorGain_ = value.gain;
                 return {commands::CommandStatus::accepted,
                         "Monitor gain updated"};
+            } else if constexpr (std::is_same_v<T, commands::ApplyAudioDeviceConfiguration>) {
+                if (transport_.playback != transport::PlaybackState::stopped)
+                    return {commands::CommandStatus::rejected,
+                            "Stop transport before applying Audio Settings",
+                            commands::CommandError::transportMustBeStopped};
+                const auto result = audioEngine_.applyAudioDeviceConfiguration(value.configuration);
+                return {result.success ? commands::CommandStatus::accepted
+                                       : commands::CommandStatus::rejected,
+                        result.success ? "Audio configuration applied (effective values shown)"
+                                       : result.errorMessage + (result.rolledBack ? "; previous configuration restored" : ""),
+                        result.success ? commands::CommandError::none
+                                       : commands::CommandError::transportUnavailable};
             } else if constexpr (std::is_same_v<T, commands::SetAudioBufferSize>) {
                 if (value.frames == 0)
                     return {commands::CommandStatus::rejected,
@@ -1268,6 +1458,11 @@ commands::CommandResult DawApplication::execute(const commands::Command& command
                     return {commands::CommandStatus::rejected,
                             "Gain parameter must be finite and between -100 and +12 dB"};
                 }
+                if (!processors::audioProParameters(processor->type.identifier).empty() &&
+                    !processors::validAudioProParameter(processor->type.identifier,
+                                                        value.parameter, value.value)) {
+                    return {commands::CommandStatus::rejected, "Invalid Audio Pro parameter"};
+                }
                 const auto preparedValue =
                     processor->type.identifier ==
                             processors::internalGainProcessorType
@@ -1350,6 +1545,7 @@ audio::ProcessingPlanSpecification DawApplication::makePlanSpecification(
         audio::ProcessingPlanTrackSpecification specification;
         specification.id = track.id;
         specification.mix = mixer::prepare(track.mix);
+        specification.automation = track.automation;
         specification.destination = route->destination;
         specification.inserts = track.inserts;
         specification.layout = track.layout;
@@ -1462,41 +1658,75 @@ commands::CommandResult DawApplication::commitRecordedAudio(
         return rejectAndClean("Recording placement exceeds the supported project-frame range",
                               CommandError::invalidState);
     }
-    auto candidate = session_.project;
-    project::ProjectState::ImportedAudio imported;
-    try {
-        imported = candidate.importAudioToTrack(
-            finalized.capture.track, finalized.prepared->media,
-            metadata.sourceFrameCount, metadata.sourceSampleRate,
-            finalized.capture.layout, placement.start);
-    } catch (...) {
-        return rejectAndClean("Recorded project material could not be staged",
-                              CommandError::preparationFailed);
+    auto trim = activePunch_;
+    if (trim) {
+        // Placement clamps negative starts to zero. A punch can account for
+        // that otherwise-unapplied compensation by skipping more source PCM
+        // before restoring the declared project locators.
+        const auto room = timeline::maximumSupportedProjectFrame().value - trim->out.value;
+        if (placement.unappliedEarlyFrames > static_cast<std::uint64_t>(room))
+            return rejectAndClean("Punch compensation exceeds project time", CommandError::invalidState);
+        const auto skipped = static_cast<std::int64_t>(placement.unappliedEarlyFrames);
+        trim->in.value += skipped;
+        trim->out.value += skipped;
+        const auto duration = static_cast<double>(metadata.sourceFrameCount.value) *
+            session_.project.sampleRate().hertz() / metadata.sourceSampleRate.hertz();
+        if (placement.start.value > trim->in.value ||
+            duration < static_cast<double>(trim->out.value - placement.start.value))
+            return rejectAndClean("Take did not cover the complete compensated punch range",
+                                  CommandError::invalidState);
     }
-    const auto* source = candidate.findSource(imported.source);
-    const auto* clip = candidate.findClip(imported.clip);
-    if (source == nullptr || clip == nullptr) {
-        return rejectAndClean("Recorded source or clip was not created",
-                              CommandError::preparationFailed);
-    }
-    history::UndoableOperation operation;
-    operation.payload = history::RecordAudio{finalized.capture.track, *source, *clip};
-    auto pending = session_.history.stage(std::move(operation));
-    if (!pending) {
-        return rejectAndClean("History capacity exceeded",
-                              CommandError::historyCapacityExceeded);
+    const auto second = session_.secondArmedTrack;
+    const auto layout = second ? media::AudioChannelLayout::mono : finalized.capture.layout;
+    std::array<audio::PreparedAudioFilePtr, 2> lanes;
+    if (second) {
+        if (finalized.capture.layout != media::AudioChannelLayout::stereo)
+            return rejectAndClean("Capture did not contain both requested inputs", CommandError::layoutMismatch);
+        auto pair = audioEngine_.splitStereoTake(std::move(finalized.prepared));
+        if (!pair.first || !pair.second || !pair.errorMessage.empty())
+            return rejectAndClean(std::move(pair.errorMessage), CommandError::preparationFailed);
+        lanes = {std::move(pair.first), std::move(pair.second)};
+    } else {
+        lanes[0] = std::move(finalized.prepared);
     }
 
+    auto candidate = session_.project;
     auto candidateWaveforms = session_.waveforms;
-    if (candidateWaveforms.store(imported.source,
-                                 finalized.prepared->waveform) !=
-        waveform::WaveformCache::StoreResult::stored) {
-        return rejectAndClean("Recorded waveform exceeds the cache budget",
-                              CommandError::capacityExceeded);
+    std::vector<audio::PreparedSourceAudio> resources;
+    std::vector<clips::ClipId> created;
+    history::RecordAudio recording;
+    for (std::size_t i = 0; i < (second ? 2U : 1U); ++i) {
+        const auto track = i == 0 ? finalized.capture.track : *second;
+        auto& lane = lanes[i];
+        if (!lane->waveform || lane->metadata.sourceFrameCount != metadata.sourceFrameCount ||
+            lane->metadata.sourceSampleRate != metadata.sourceSampleRate ||
+            lane->metadata.channelCount != media::channelCount(layout))
+            return rejectAndClean("Recorded input could not be verified", CommandError::preparationFailed);
+        const auto imported = candidate.importAudioToTrack(track, lane->media, metadata.sourceFrameCount,
+            metadata.sourceSampleRate, layout, placement.start);
+        if (trim && (!candidate.trimClipRight(imported.clip, trim->out) ||
+                     !candidate.trimClipLeft(imported.clip, trim->in) ||
+                     (trim->in != activePunch_->in && !candidate.moveClip(imported.clip, activePunch_->in))))
+            return rejectAndClean("Could not place the complete punch region", CommandError::preparationFailed);
+        const auto* source = candidate.findSource(imported.source);
+        const auto* clip = candidate.findClip(imported.clip);
+        if (!source || !clip)
+            return rejectAndClean("Recorded source or clip was not created", CommandError::preparationFailed);
+        history::RecordedLane edit{track, *source, *clip};
+        if (i == 0) recording.first = std::move(edit);
+        else recording.second = std::make_shared<const history::RecordedLane>(std::move(edit));
+        if (candidateWaveforms.store(imported.source, lane->waveform) !=
+            waveform::WaveformCache::StoreResult::stored)
+            return rejectAndClean("Recorded waveform exceeds the cache budget", CommandError::capacityExceeded);
+        resources.push_back({imported.source, std::move(lane)});
+        created.push_back(imported.clip);
     }
-    auto plan = audioEngine_.prepareProcessingPlanWithAudio(
-        makePlanSpecification(candidate), imported.source,
-        std::move(finalized.prepared));
+    history::UndoableOperation operation;
+    operation.payload = std::move(recording);
+    auto pending = session_.history.stage(std::move(operation));
+    if (!pending) return rejectAndClean("History capacity exceeded", CommandError::historyCapacityExceeded);
+    auto plan = audioEngine_.prepareProcessingPlanWithSources(
+        makePlanSpecification(candidate), std::move(resources));
     if (!plan.success()) {
         return rejectAndClean(std::move(plan.errorMessage),
                               CommandError::preparationFailed);
@@ -1527,58 +1757,51 @@ commands::CommandResult DawApplication::commitRecordedAudio(
         return rejectAndClean("Recorded processing plan could not be committed",
                               CommandError::commitFailed);
     }
-    lastCommittedUnappliedEarlyFrames_ = placement.unappliedEarlyFrames;
+    lastCommittedUnappliedEarlyFrames_ = trim ? 0 : placement.unappliedEarlyFrames;
     audioEngine_.confirmRecordingCommit();
     return {CommandStatus::accepted, "Recording committed", CommandError::none,
-            {}, {imported.clip}};
+            {}, std::move(created)};
 }
 
 commands::CommandResult DawApplication::redoRecordedAudio(
     const history::RecordAudio& recording) {
     using namespace commands;
-    if (session_.project.findTrack(recording.track) == nullptr)
-        return {CommandStatus::rejected, "Recorded TrackId is unavailable",
-                CommandError::historyInvalid};
-    if (!recording.source.media.fingerprint)
-        return {CommandStatus::rejected, "Recorded media has no fingerprint",
-                CommandError::historyInvalid};
-    auto prepared = audioEngine_.prepareVerifiedWav(
-        recording.source.media.originalPath,
-        *recording.source.media.fingerprint, 0);
-    if (!prepared.success())
-        return {CommandStatus::rejected,
-                prepared.errorMessage.empty() ? "Recorded media is missing or changed"
-                                              : std::move(prepared.errorMessage),
-                CommandError::preparationFailed, std::move(prepared.result)};
-    if (prepared.prepared->metadata.sourceFrameCount != recording.source.frameCount ||
-        prepared.prepared->metadata.sourceSampleRate != recording.source.sampleRate ||
-        prepared.prepared->metadata.channelCount !=
-            media::channelCount(recording.source.layout))
-        return {CommandStatus::rejected, "Recorded media metadata changed",
-                CommandError::preparationFailed};
-    if (!prepared.prepared->waveform)
-        return {CommandStatus::rejected,
-                prepared.prepared->waveformDiagnostic.empty()
-                    ? "Recorded waveform could not be prepared"
-                    : prepared.prepared->waveformDiagnostic,
-                CommandError::preparationFailed};
-
     auto candidate = session_.project;
     history::UndoableOperation operation;
     operation.payload = recording;
     if (!operation.apply(candidate, true))
-        return {CommandStatus::rejected, "Recording history diverged",
-                CommandError::historyInvalid};
+        return {CommandStatus::rejected, "Recording history diverged", CommandError::historyInvalid};
     auto candidateWaveforms = session_.waveforms;
-    if (candidateWaveforms.store(recording.source.id,
-                                 prepared.prepared->waveform) !=
-        waveform::WaveformCache::StoreResult::stored)
-        return {CommandStatus::rejected,
-                "Recorded waveform exceeds the cache budget",
-                CommandError::capacityExceeded};
-    auto plan = audioEngine_.prepareProcessingPlanWithAudio(
-        makePlanSpecification(candidate), recording.source.id,
-        std::move(prepared.prepared));
+    std::vector<audio::PreparedSourceAudio> resources;
+    std::size_t candidateBytes{};
+    for (const auto* lane : {&recording.first, recording.second.get()}) {
+        if (!lane) continue;
+        const auto& source = lane->source;
+        if (!source.media.fingerprint)
+            return {CommandStatus::rejected, "Recorded media has no fingerprint", CommandError::historyInvalid};
+        auto prepared = audioEngine_.prepareVerifiedWav(source.media.originalPath,
+            *source.media.fingerprint, candidateBytes);
+        if (!prepared.success())
+            return {CommandStatus::rejected,
+                    prepared.errorMessage.empty() ? "Recorded media is missing or changed" : std::move(prepared.errorMessage),
+                    CommandError::preparationFailed, std::move(prepared.result)};
+        const auto& metadata = prepared.prepared->metadata;
+        if (metadata.sourceFrameCount != source.frameCount || metadata.sourceSampleRate != source.sampleRate ||
+            metadata.channelCount != media::channelCount(source.layout))
+            return {CommandStatus::rejected, "Recorded media metadata changed", CommandError::preparationFailed};
+        if (!prepared.prepared->waveform)
+            return {CommandStatus::rejected,
+                    prepared.prepared->waveformDiagnostic.empty() ? "Recorded waveform could not be prepared"
+                                                                  : prepared.prepared->waveformDiagnostic,
+                    CommandError::preparationFailed};
+        if (candidateWaveforms.store(source.id, prepared.prepared->waveform) !=
+            waveform::WaveformCache::StoreResult::stored)
+            return {CommandStatus::rejected, "Recorded waveform exceeds the cache budget", CommandError::capacityExceeded};
+        candidateBytes += metadata.sourceFrameCount.value * metadata.channelCount * sizeof(float);
+        resources.push_back({source.id, std::move(prepared.prepared)});
+    }
+    auto plan = audioEngine_.prepareProcessingPlanWithSources(
+        makePlanSpecification(candidate), std::move(resources));
     if (!plan.success())
         return {CommandStatus::rejected, std::move(plan.errorMessage),
                 CommandError::preparationFailed};
@@ -1823,6 +2046,9 @@ void DawApplication::synchroniseRecording() noexcept {
             return;
         }
         auto finalizationWarning = finalized.warningMessage;
+        if (activePunch_) finalizationWarning += " | Punch region placed, complete take retained";
+        if (session_.secondArmedTrack)
+            finalizationWarning += " | Inputs 1 and 2 recorded separately, stereo safety copy retained";
         auto committed = commitRecordedAudio(std::move(finalized));
         if (committed.status == commands::CommandStatus::accepted) {
             recordingPhase_ = audio::RecordingPhase::complete;
@@ -1864,6 +2090,15 @@ mixer::MeterSnapshot DawApplication::meterSnapshot() const noexcept {
 InputMonitoringReadModel DawApplication::inputMonitoringReadModel() const noexcept {
     return {inputMonitoringEnabled_, monitorGain_, inputMonitoringRouteSupported_,
             inputMonitoringLifecycleForcedOff_, inputMeterAvailable_, inputMeterPeak_};
+}
+
+audio::AudioDeviceConfigurationReadModel DawApplication::audioDeviceConfiguration() {
+    return audioEngine_.audioDeviceConfiguration();
+}
+
+audio::AudioDeviceCapabilities DawApplication::audioDeviceCapabilities(
+    const std::string& input, const std::string& output) {
+    return audioEngine_.audioDeviceCapabilities(input, output);
 }
 
 audio::DeviceLatencyReadModel DawApplication::deviceLatencyReadModel() const {

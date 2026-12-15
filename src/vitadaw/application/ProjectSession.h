@@ -17,6 +17,12 @@ struct ProjectSession {
     waveform::WaveformCache waveforms;
     std::uint64_t appliedTemporalRevision{};
     std::optional<tracks::TrackId> armedTrack;
+    std::optional<tracks::TrackId> secondArmedTrack;
+    void reconcileArming() noexcept {
+        if (armedTrack && !project.findTrack(*armedTrack)) armedTrack.reset();
+        if (!armedTrack || (secondArmedTrack && !project.findTrack(*secondArmedTrack)))
+            secondArmedTrack.reset();
+    }
     [[nodiscard]] bool dirty() const noexcept { return history.currentStateToken() != savedStateToken; }
     void adopt(project::ProjectState& candidate, std::filesystem::path& path,
                waveform::WaveformCache& candidateWaveforms) noexcept {
@@ -30,6 +36,7 @@ struct ProjectSession {
         metronomeLevel = {};
         appliedTemporalRevision = 0;
         armedTrack.reset();
+        secondArmedTrack.reset();
     }
 };
 } // namespace vitadaw::application

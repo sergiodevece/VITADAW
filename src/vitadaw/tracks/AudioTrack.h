@@ -1,7 +1,8 @@
 #pragma once
 
 #include "vitadaw/clips/AudioClip.h"
-#include "vitadaw/mixer/MixerState.h"
+#include "vitadaw/mixer/TrackAutomation.h"
+#include <optional>
 #include "vitadaw/processors/ProcessorState.h"
 
 #include <compare>
@@ -25,6 +26,7 @@ struct AudioTrack {
     std::vector<clips::AudioClip> clips;
     mixer::TrackMixState mix;
     processors::InsertChain inserts;
+    std::optional<mixer::TrackAutomation> automation{};
 
     [[nodiscard]] bool hasAudio() const noexcept { return !clips.empty(); }
     bool operator==(const AudioTrack&) const = default;

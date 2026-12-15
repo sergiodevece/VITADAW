@@ -19,6 +19,7 @@ struct AudioDeviceInfo {
     std::uint32_t bufferSizeFrames{};
     std::uint32_t availableInputChannels{};
     std::uint32_t availableOutputChannels{};
+    std::string inputDeviceName;
 
     bool operator==(const AudioDeviceInfo&) const = default;
 };

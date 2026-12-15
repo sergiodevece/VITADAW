@@ -10,6 +10,7 @@
 #endif
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
+#include <stdio.h> // renamex_np, RENAME_EXCL
 #endif
 
 namespace vitadaw::platform::files {
@@ -78,6 +79,12 @@ ReadResult NativeProjectFileIO::read(const std::filesystem::path& path, std::siz
 #endif
 }
 PersistenceResult NativeProjectFileIO::replace(const std::filesystem::path& path, std::string_view bytes) {
+    return publish(path, bytes, false);
+}
+PersistenceResult NativeProjectFileIO::createExclusive(const std::filesystem::path& path, std::string_view bytes) {
+    return publish(path, bytes, true);
+}
+PersistenceResult NativeProjectFileIO::publish(const std::filesystem::path& path, std::string_view bytes, bool exclusive) {
 #ifdef __APPLE__
     // Prepare every string before rename. Afterwards only syscalls and trivial results.
     auto pattern = (path.parent_path() / ".vitadaw-save-XXXXXX").string();
@@ -99,14 +106,22 @@ PersistenceResult NativeProjectFileIO::replace(const std::filesystem::path& path
     }
     if (fault_ == PersistencePhase::flush || ::fsync(temp.value) || ::fcntl(temp.value, F_FULLFSYNC))
         return error(PersistenceCode::ioError, PersistencePhase::flush, errno);
-    if (fault_ == PersistencePhase::replace || ::rename(name.data(), path.c_str()))
-        return error(PersistenceCode::atomicReplaceFailed, PersistencePhase::replace, errno);
+    if (fault_ == PersistencePhase::replace)
+        return error(PersistenceCode::atomicReplaceFailed, PersistencePhase::replace);
+    const int outcome = exclusive ? ::renamex_np(name.data(), path.c_str(), RENAME_EXCL)
+                                  : ::rename(name.data(), path.c_str());
+    if (outcome != 0) {
+        const auto failure = errno;
+        return error(exclusive && failure == EEXIST ? PersistenceCode::destinationExists
+                                                    : PersistenceCode::atomicReplaceFailed,
+                     PersistencePhase::replace, failure);
+    }
     cleanup.active = false;
     if (fault_ == PersistencePhase::durability || ::fsync(directory.value))
         return error(PersistenceCode::durabilityUncertain, PersistencePhase::durability, errno);
     return {};
 #else
-    (void)path; (void)bytes;
+    (void)path; (void)bytes; (void)exclusive;
     return error(PersistenceCode::unsupportedBackend, PersistencePhase::replace);
 #endif
 }

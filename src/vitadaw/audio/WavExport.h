@@ -4,19 +4,27 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <string>
 
 namespace vitadaw::audio {
 
-// Public control-side request for the 0.8.1A streaming WAV foundation. The
-// nested render request owns the explicit half-open project range and output
-// format. Only float32 WAV mono/stereo is supported in this iteration. Mono
-// uses the existing OfflineRenderer one-channel semantics; no new downmix law
-// is introduced here. Classic RIFF/WAV is rejected before writing when its
-// 32-bit data chunk would overflow (RF64 is deliberately out of scope).
+// Keep the original API and aggregate defaults for existing float WAV callers.
+// AIFF is signed big-endian PCM. Float export preserves finite overs. Integer
+// output saturates, and can apply triangular dither before quantization.
+enum class ExportEncoding : std::uint8_t {
+    wavFloat32, wavPcm16, wavPcm24, aiffPcm16, aiffPcm24
+};
+
 struct WavExportRequest {
     std::filesystem::path destination;
     OfflineRenderRequest render;
+    ExportEncoding encoding{ExportEncoding::wavFloat32};
+    bool dither{};
+    // Empty = mix. Otherwise isolate one track through the current bus,
+    // send and master graph. Existing mute and solo choices still apply.
+    std::optional<tracks::TrackId> stem{};
 };
 
 // Export progress uses the nested render's total frame count. The terminal
@@ -50,10 +58,16 @@ struct WavExportResult {
     std::filesystem::path retainedTemporaryFile;
     std::string errorMessage;
     std::string warningMessage;
+    std::uint64_t clippedSamples{};
 
     [[nodiscard]] bool success() const noexcept {
         return status == WavExportStatus::success;
     }
 };
+
+// Captured on the control thread. A job owns its immutable audio resources,
+// can outlive that adapter and can run repeatedly on one background worker.
+using ExportSnapshot = std::function<WavExportResult(
+    const WavExportRequest&, OfflineRenderCallbacks)>;
 
 } // namespace vitadaw::audio

@@ -1,6 +1,16 @@
 #include "vitadaw/platform/juce/MainWindow.h"
+#include "vitadaw/platform/juce/ProjectActions.h"
 #include "vitadaw/platform/juce/TimelineComponent.h"
+#include "vitadaw/platform/juce/AudioSettingsComponent.h"
 
+#include "vitadaw/platform/juce/MixerPanel.h"
+#include "vitadaw/platform/juce/InsertWindow.h"
+#include "vitadaw/platform/juce/MidiEditor.h"
+#include "vitadaw/platform/juce/ExportWindow.h"
+#include "vitadaw/platform/juce/SessionInspector.h"
+#include "vitadaw/platform/juce/StudioStyle.h"
+#include "vitadaw/platform/juce/ExternalPluginWindow.h"
+#include "vitadaw/platform/juce/DiagnosticSession.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -84,10 +94,107 @@ class AudioStatusComponent final : public juce::Component {
 public:
     std::function<void()> documentLoaded;
 
+    bool sessionAvailable() {
+        if (stale_ || confirming_ || projectActions_.busy() || fileChooser_) return false;
+        if (external_ && external_->isBusy()) {
+            showResult({commands::CommandStatus::rejected,"Wait for external processing or cancel it first"});
+            external_->toFront(true);
+            return false;
+        }
+        if (midi_ && midi_->isVisible()) { midi_->toFront(true); return false; }
+        if (exports_ && exports_->isVisible()) {
+            exports_->toFront(true);
+            showResult({commands::CommandStatus::rejected,"Close Export before changing sessions"});
+            return false;
+        }
+        return true;
+    }
+    void newProject() { if (sessionAvailable()) projectActions_.newProject(); }
+    void recoverProject() { if (sessionAvailable()) projectActions_.open(true); }
+    void requestQuit() {
+        if (midi_ && midi_->isVisible()) { midi_->closeButtonPressed(); return; }
+        if (sessionAvailable()) projectActions_.requestQuit();
+    }
+    void serviceAutosave(application::AutosaveSchedule& schedule) {
+        projectActions_.serviceAutosave(schedule);
+    }
+
     AudioStatusComponent(commands::ICommandDispatcher& dispatcher,
                          application::DawApplication& application)
         : dispatcher_(dispatcher), application_(application),
-          timeline_(dispatcher, application) {
+          timeline_(dispatcher, application), mixer_(application) {
+        setLookAndFeel(&style_);
+        setWantsKeyboardFocus(true);
+        addChildComponent(inspector_);
+        addAndMakeVisible(inspect_);
+        addAndMakeVisible(pluginButton_);
+        inspect_.setClickingTogglesState(true);
+        inspect_.onClick=[this] {
+            if (inspect_.getToggleState()) {
+                mixerButton_.setToggleState(false,juce::dontSendNotification);
+                detailsButton_.setToggleState(false,juce::dontSendNotification);
+            }
+            resized();
+        };
+        pluginButton_.onClick=[this] {
+            if (!sessionAvailable()) return;
+            if (!external_) {
+                external_=std::make_unique<ExternalPluginWindow>(dispatcher_,application_);
+                external_->onImported=[this] { timeline_.refreshModel(false); updateHistoryControls(); };
+            }
+            external_->setVisible(true);
+            external_->toFront(true);
+        };
+        playButton_.setColour(juce::TextButton::buttonColourId,juce::Colour{0xff206056});
+        exportButton_.setColour(juce::TextButton::buttonColourId,juce::Colour{0xff30557b});
+        resultLabel_.setColour(juce::Label::textColourId,juce::Colour{0xff89d7ca});
+        for (auto* b:{&create_,&recover_,&exportButton_,&midiButton_}) addAndMakeVisible(*b);
+        create_.onClick=[this] {newProject();};
+        recover_.onClick=[this] {recoverProject();};
+        exportButton_.onClick=[this] {
+            if (stale_ || projectActions_.busy() || fileChooser_) return;
+            if (exports_ && exports_->isVisible()) exports_->toFront(true);
+            else exports_=std::make_unique<ExportWindow>(application_);
+        };
+        midiButton_.onClick=[this] {
+            if (!sessionAvailable()) return;
+            midi_=std::make_unique<MidiEditorWindow>(dispatcher_,application_,timeline_.selectedTrackId());
+            midi_->trackPrinted=[this] {timeline_.refreshModel(false); updateHistoryControls();};
+        };
+        mixer_.editInserts=[this](processors::InsertTarget destination) {
+            inserts_=std::make_unique<InsertWindow>(dispatcher_,application_,destination);
+        };
+        brand_.setText("VITA  /  DAW", juce::dontSendNotification);
+        brand_.setFont(juce::FontOptions{18.0F,juce::Font::bold});
+        brand_.setColour(juce::Label::textColourId, juce::Colour{0xff69deca});
+        addAndMakeVisible(brand_);
+        projectName_.setJustificationType(juce::Justification::centred);
+        addAndMakeVisible(projectName_);
+        for(auto* b : {&mixerButton_,&detailsButton_,&addAux_}) addAndMakeVisible(*b);
+        addChildComponent(mixer_);
+        mixer_.issue = [this](const commands::Command& c){ dispatch(c); };
+        addAux_.onClick = [this] {
+            auto n = application_.project().routing().buses().size()+1;
+            dispatch(commands::AddBus{"Aux " + std::to_string(n)});
+        };
+        mixerButton_.setClickingTogglesState(true);
+        mixerButton_.onClick = [this] { inspect_.setToggleState(false,juce::dontSendNotification); resized(); };
+        detailsButton_.setClickingTogglesState(true);
+        detailsButton_.onClick = [this] { inspect_.setToggleState(false,juce::dontSendNotification); resized(); };
+        for(auto* e:{&bpm_,&bar_,&signature_}) {
+            addAndMakeVisible(*e);
+            e->setJustification(juce::Justification::centred);
+        }
+        bpm_.setTitle("Tempo in BPM");
+        bpm_.setInputRestrictions(7,"0123456789.");
+        bpm_.setText(juce::String(application.project().musicalTime().tempo.events.front().bpm.value,2),false);
+        bar_.setTitle("Event bar");
+        bar_.setInputRestrictions(7,"0123456789");
+        bar_.setText("1",false);
+        signature_.setTitle("Time signature");
+        signature_.setInputRestrictions(5,"0123456789/");
+        const auto initial = application.project().musicalTime().signatures.events.front().signature;
+        signature_.setText(juce::String(initial.numerator)+"/"+juce::String(initial.denominator),false);
         for (auto* label : {&statusLabel_, &transportLabel_, &meterLabel_, &inputMeterLabel_,
                             &resultLabel_}) {
             label->setColour(juce::Label::textColourId, juce::Colours::white);
@@ -104,13 +211,10 @@ public:
         }
         loopbackTrialsLabel_.setJustificationType(juce::Justification::topLeft);
         loopbackTrialsLabel_.setFont(juce::FontOptions{11.5F});
-        audioBuffer_.onChange = [this] {
-            const auto index = audioBuffer_.getSelectedItemIndex();
-            if (index < 0 || static_cast<std::size_t>(index) >= displayedBufferSizes_.size()) return;
-            dispatch(commands::SetAudioBufferSize{
-                displayedBufferSizes_[static_cast<std::size_t>(index)]});
+        audioSettingsButton_.onClick = [this] {
+            audioSettingsWindow_ = std::make_unique<AudioSettingsWindow>(dispatcher_, application_);
         };
-        addAndMakeVisible(audioBuffer_);
+        addAndMakeVisible(audioSettingsButton_);
 
         timeline_.commandCompleted = [this](const commands::CommandResult& result) {
             showResult(result);
@@ -168,6 +272,19 @@ public:
             dispatch(commands::SetTrackRecordArmed{
                 *selected, application_.armedTrack() != selected});
         };
+        addAndMakeVisible(duplicateTrack_);
+        addAndMakeVisible(punch_);
+        duplicateTrack_.onClick=[this] {
+            if (const auto selected=timeline_.selectedTrackId())
+                dispatch(commands::AddAudioTrack::duplicate(*selected));
+        };
+        punch_.onClick=[this] { dispatch(commands::Record{true}); };
+        punch_.setTitle("Punch into an empty locator range. Stop after the end locator.");
+        addAndMakeVisible(armSecond_);
+        armSecond_.onClick = [this] {
+            if (const auto selected = timeline_.selectedTrackId())
+                dispatch(commands::SetTrackRecordArmed{*selected,application_.secondArmedTrack()!=selected,true});
+        };
         recordButton_.onClick = [this] { dispatch(commands::Record{}); };
         undoButton_.onClick = [this] { dispatch(commands::Undo{}); };
         redoButton_.onClick = [this] { dispatch(commands::Redo{}); };
@@ -175,10 +292,29 @@ public:
         saveAsButton_.onClick = [this] { chooseProject(true); };
         loadProjectButton_.onClick = [this] { chooseProject(false); };
         tempo100_.onClick = [this] {
-            dispatch(commands::SetTempo{application_.project().musicalTime().tempo.events.front().id, {100.0}});
+            dispatch(commands::SetTempo{application_.project().musicalTime().tempo.events.front().id, {bpm_.getText().getDoubleValue()}});
         };
-        tempoChange_.onClick = [this] { dispatch(commands::AddTempoChange{{16 * musical::ppq}, {60.0}}); };
-        signatureChange_.onClick = [this] { dispatch(commands::AddTimeSignatureChange{{8}, {7,8}}); };
+        tempoChange_.onClick = [this] {
+            const auto bar = bar_.getText().getLargeIntValue()-1;
+            const auto tick = application_.musicalTime().tickAt({{bar},{0},{0}});
+            if (bar<0 || !tick) return showResult({commands::CommandStatus::rejected,"Invalid bar"});
+            const musical::TempoBpm value{bpm_.getText().getDoubleValue()};
+            for (const auto& event:application_.project().musicalTime().tempo.events)
+                if (event.tick==tick.value) return dispatch(commands::SetTempo{event.id,value});
+            dispatch(commands::AddTempoChange{tick.value,value});
+        };
+        signatureChange_.onClick = [this] {
+            const auto bar = bar_.getText().getLargeIntValue()-1;
+            const auto text=signature_.getText();
+            const auto n=text.upToFirstOccurrenceOf("/",false,false).getIntValue();
+            const auto d=text.fromFirstOccurrenceOf("/",false,false).getIntValue();
+            if (bar<0 || text!=juce::String(n)+"/"+juce::String(d))
+                return showResult({commands::CommandStatus::rejected,"Use a valid bar and time signature"});
+            const musical::TimeSignature value{static_cast<unsigned>(n),static_cast<unsigned>(d)};
+            for (const auto& event:application_.project().musicalTime().signatures.events)
+                if (event.bar.value==bar) return dispatch(commands::SetTimeSignature{event.id,value});
+            dispatch(commands::AddTimeSignatureChange{{bar},value});
+        };
         startBar_.setText("2", false);
         endBar_.setText("4", false);
         startBarLabel_.setText("Start Bar", juce::dontSendNotification);
@@ -285,6 +421,45 @@ public:
         updateHistoryControls();
     }
 
+    bool checkViews(const juce::File& destination) {
+        setSize(1110,630);
+        setTransportState(application_.transport(),application_.project().sampleRate());
+        setMeterState(application_.meterSnapshot());
+        auto snapshot = [&](const char* path) {
+            const auto file = destination.getChildFile(path);
+            if (file.exists()) return false;
+            auto out = file.createOutputStream();
+            if (!out || !juce::PNGImageFormat{}.writeImageToStream(
+                    createComponentSnapshot(getLocalBounds()),*out)) return false;
+            out->flush();
+            return out->getStatus().wasOk();
+        };
+        if (!timeline_.isVisible() || !snapshot("arrange.png")) return false;
+        addMonoTrack_.onClick();
+        addStereoTrack_.onClick();
+        // Direct fixture setup must not answer a user-facing confirmation.
+        if (dispatcher_.dispatch(commands::AddBus{"Aux 1"}).status!=commands::CommandStatus::accepted)
+            return false;
+        if (application_.project().tracks().size()!=2 ||
+            application_.project().routing().buses().size()!=1) return false;
+        if (!checkDiagnosticSession(application_,dispatcher_,destination)) return false;
+        setSize(1250,758);
+        setTransportState(application_.transport(),application_.project().sampleRate());
+        setMeterState(application_.meterSnapshot());
+        if (!snapshot("session.png")) return false;
+        inspect_.setToggleState(true,juce::dontSendNotification);
+        inspect_.onClick();
+        if (!inspector_.isVisible() || !snapshot("inspector.png")) return false;
+        mixerButton_.setToggleState(true,juce::dontSendNotification);
+        mixerButton_.onClick();
+        setTransportState(application_.transport(),application_.project().sampleRate());
+        if (!mixer_.isVisible() || !snapshot("mixer.png")) return false;
+        detailsButton_.setToggleState(true,juce::dontSendNotification);
+        detailsButton_.onClick();
+        return !mixer_.isVisible() && loopbackRun_.isVisible() && snapshot("diagnostics.png");
+    }
+
+    ~AudioStatusComponent() override { setLookAndFeel(nullptr); }
     void setTransportState(const transport::TransportState& state,
                            timeline::SampleRate projectSampleRate) {
         const auto position = timeline::projectPositionToSeconds(state.position,
@@ -305,6 +480,25 @@ public:
             text << " | Bars: " << juce::String(p.bar.value + 1) << "|" << juce::String(p.beat.value + 1) << "|" << juce::String(p.tick.value);
             transportLabel_.setText(text, juce::dontSendNotification);
         }
+        if (locatorRevision_!=application_.musicalRevision()) {
+            locatorRevision_=application_.musicalRevision();
+            appliedRange_.clear();
+            if (const auto range=application_.project().loopRange()) {
+                auto showBar=[&](auto tick,juce::TextEditor& editor)->juce::String {
+                    const auto& map=application_.musicalTime();
+                    const auto at=map.exactProjectFrameAtTick(tick);
+                    if (!at) return "?";
+                    const auto pos=map.musicalPositionAt(at.value);
+                    if (!pos) return "?";
+                    const auto& m=pos.value;
+                    editor.setText(m.beat.value==0 && m.tick.value==0 ? juce::String(m.bar.value+1) : juce::String{},false);
+                    return juce::String(m.bar.value+1)+"|"+juce::String(m.beat.value+1)+"|"+juce::String(m.tick.value);
+                };
+                appliedRange_="   /   Range "+showBar(range->start,startBar_)+" - "+showBar(range->end,endBar_);
+            }
+        }
+        if (appliedRange_.isNotEmpty()) text<<appliedRange_;
+        transportLabel_.setText(text,juce::dontSendNotification);
         for (auto* button : {&tempo100_, &tempoChange_, &signatureChange_})
             button->setEnabled(state.playback == transport::PlaybackState::stopped);
         const auto stopped = state.playback == transport::PlaybackState::stopped;
@@ -315,7 +509,19 @@ public:
                                    recordingPhase == audio::RecordingPhase::finalizing;
         const auto selected = timeline_.selectedTrackId();
         const auto armed = application_.armedTrack();
-        armButton_.setButtonText(armed && selected == armed ? "Disarm Track" : "Arm Track");
+        armButton_.setButtonText(armed && selected == armed ? "Disarm 1" : "Arm 1");
+        const auto second = application_.secondArmedTrack();
+        armSecond_.setButtonText(second && selected == second ? "Disarm 2" : "Arm 2");
+        armSecond_.setEnabled(stopped && !recordingBusy && armed && selected && selected!=armed);
+        if (second && armed) {
+            const auto bytes=application_.activeMediaBytes();
+            constexpr std::size_t budget=512U*1024U*1024U-44;
+            const auto rate=application_.deviceLatencyReadModel().sampleRateHz;
+            text << "   |   Dual mono";
+            if (rate>0) text << "   /   RAM limit ~" << juce::String(static_cast<double>(
+                budget-std::min(bytes,budget))/20.0/rate,0) << " s";
+            transportLabel_.setText(text,juce::dontSendNotification);
+        }
         armButton_.setEnabled(stopped && !recordingBusy && selected.has_value());
         recordButton_.setButtonText(recordingCanStop ? "Stop Record" : "Record");
         recordButton_.setEnabled(recordingCanStop ||
@@ -335,6 +541,13 @@ public:
                                           : " | " + juce::String(application_.recordingError())),
                                      juce::dontSendNotification);
         }
+        duplicateTrack_.setEnabled(selected && stopped && !recordingBusy);
+        punch_.setEnabled(stopped && !recordingBusy && armed && !application_.loopEnabled());
+        pluginButton_.setEnabled(stopped && !recordingBusy);
+        midiButton_.setEnabled(stopped && !recordingBusy);
+        exportButton_.setEnabled(stopped && !recordingBusy);
+        create_.setEnabled(stopped && !recordingBusy);
+        recover_.setEnabled(stopped && !recordingBusy);
         addMonoTrack_.setEnabled(stopped);
         addStereoTrack_.setEnabled(stopped);
         deleteTrack_.setEnabled(stopped);
@@ -353,6 +566,7 @@ public:
         updateMonitoringControls();
         updateDeviceLatencyControls();
         updateLoopbackControls(state.playback);
+        if (audioSettingsWindow_) audioSettingsWindow_->updateAvailability();
         timeline_.setTransportState(state);
         updateHistoryControls();
     }
@@ -360,7 +574,8 @@ public:
     void setAudioDeviceState(const audio::AudioDeviceState& state) {
         juce::String text;
         if (state.status == audio::AudioDeviceStatus::active) {
-            text << "Audio: " << state.info.outputDeviceName << " | "
+            text << "Input: " << (state.info.inputDeviceName.empty() ? "None" : state.info.inputDeviceName)
+                 << " | Output: " << state.info.outputDeviceName << " | "
                  << juce::String(state.info.sampleRate, 0) << " Hz | "
                  << static_cast<int>(state.info.bufferSizeFrames) << " frames | "
                  << static_cast<int>(state.info.availableInputChannels) << " in / "
@@ -374,6 +589,12 @@ public:
     }
 
     void setMeterState(const mixer::MeterSnapshot& meters) {
+        mixer_.update(meters);
+        inspector_.refresh(application_,timeline_.selectedTrackId());
+        const auto& session=application_.session();
+        const auto title=session.projectFilePath.empty() ? juce::String("Untitled") :
+            juce::String(session.projectFilePath.filename().string());
+        projectName_.setText(title+(session.dirty() ? "   *" : ""),juce::dontSendNotification);
         juce::String text{"Meters: Master "};
         text << juce::String(meters.master.left, 3) << " / "
              << juce::String(meters.master.right, 3);
@@ -387,84 +608,120 @@ public:
     }
 
     void paint(juce::Graphics& graphics) override {
-        graphics.fillAll(juce::Colour{0xff17191d});
+        graphics.fillAll(juce::Colour{0xff141820});
+        graphics.setColour(juce::Colour{0xff1f2631});
+        graphics.fillRect(0,0,getWidth(),82);
+        graphics.setColour(juce::Colour{0xff354252});
+        graphics.drawHorizontalLine(81,0.0F,static_cast<float>(getWidth()));
+    }
+
+    bool keyPressed(const juce::KeyPress& k) override {
+        if (k.getModifiers().isCommandDown()) {
+            switch(k.getKeyCode()) {
+                case 'S': if(k.getModifiers().isShiftDown()) chooseProject(true);
+                          else dispatch(commands::SaveProject{});
+                          return true;
+                case 'O': if (k.getModifiers().isShiftDown()) recoverProject();
+                          else chooseProject(false);
+                          return true;
+                case 'N': newProject(); return true;
+                case 'E': exportButton_.triggerClick(); return true;
+                case 'I': importButton_.triggerClick(); return true;
+                case 'Z': if(k.getModifiers().isShiftDown()) dispatch(commands::Redo{});
+                          else dispatch(commands::Undo{});
+                          return true;
+            }
+        }
+        if(k.getKeyCode()==juce::KeyPress::spaceKey) {
+            if(application_.transport().playback==transport::PlaybackState::playing)
+                dispatch(commands::Pause{});
+            else dispatch(commands::Play{});
+            return true;
+        }
+        return false;
     }
 
     void resized() override {
-        auto bounds = getLocalBounds().reduced(12);
-        statusLabel_.setBounds(bounds.removeFromTop(26));
-        transportLabel_.setBounds(bounds.removeFromTop(26));
-        meterLabel_.setBounds(bounds.removeFromTop(22));
-        inputMeterLabel_.setBounds(bounds.removeFromTop(22));
-        auto deviceRow = bounds.removeFromTop(28);
-        audioBuffer_.setBounds(deviceRow.removeFromLeft(210));
-        inputLatencyLabel_.setBounds(deviceRow.removeFromLeft(235));
-        outputLatencyLabel_.setBounds(deviceRow.removeFromLeft(245));
-        monitoringLatencyLabel_.setBounds(deviceRow);
-        auto musicalRow = bounds.removeFromTop(28);
-        tempo100_.setBounds(musicalRow.removeFromLeft(160));
-        tempoChange_.setBounds(musicalRow.removeFromLeft(240));
-        signatureChange_.setBounds(musicalRow.removeFromLeft(240));
-
-        auto loopRow = bounds.removeFromTop(30);
-        startBarLabel_.setBounds(loopRow.removeFromLeft(62));
-        startBar_.setBounds(loopRow.removeFromLeft(54));
-        loopRow.removeFromLeft(4);
-        endBarLabel_.setBounds(loopRow.removeFromLeft(56));
-        endBar_.setBounds(loopRow.removeFromLeft(54));
-        loopRow.removeFromLeft(4);
-        applyLoop_.setBounds(loopRow.removeFromLeft(130));
-        loopRow.removeFromLeft(6);
-        loopEnabled_.setBounds(loopRow.removeFromLeft(105));
-        loopRow.removeFromLeft(12);
-        metronomeEnabled_.setBounds(loopRow.removeFromLeft(110));
-        metronomeLevel_.setBounds(loopRow.removeFromLeft(190));
-
-        auto monitoringRow = bounds.removeFromTop(30);
-        monitorButton_.setBounds(monitoringRow.removeFromLeft(130));
-        monitoringRow.removeFromLeft(8);
-        monitorGain_.setBounds(monitoringRow.removeFromLeft(210));
-        recordingOffset_.setBounds(monitoringRow.removeFromLeft(230));
-        recordingPlacementLabel_.setBounds(bounds.removeFromTop(24));
-
-        loopbackInstructionLabel_.setBounds(bounds.removeFromTop(22));
-        auto loopbackRow = bounds.removeFromTop(30);
-        loopbackOutput_.setBounds(loopbackRow.removeFromLeft(235));
-        loopbackRow.removeFromLeft(6);
-        loopbackInput_.setBounds(loopbackRow.removeFromLeft(235));
-        loopbackRow.removeFromLeft(6);
-        loopbackRun_.setBounds(loopbackRow.removeFromLeft(94));
-        loopbackRow.removeFromLeft(6);
-        loopbackCancel_.setBounds(loopbackRow.removeFromLeft(82));
-        loopbackResultLabel_.setBounds(bounds.removeFromTop(24));
-        loopbackDetailLabel_.setBounds(bounds.removeFromTop(24));
-        loopbackTrialsLabel_.setBounds(bounds.removeFromTop(88));
-
-        auto commandRow = bounds.removeFromTop(32);
-        armButton_.setBounds(commandRow.removeFromLeft(112));
-        commandRow.removeFromLeft(5);
-        recordButton_.setBounds(commandRow.removeFromLeft(84));
-        commandRow.removeFromLeft(10);
-        for (auto* button : {&playButton_, &pauseButton_, &stopButton_, &undoButton_, &redoButton_,
-                             &saveButton_, &saveAsButton_, &loadProjectButton_}) {
-            const auto width = button == &loadProjectButton_ ? 126 :
-                               button == &saveAsButton_ ? 88 : 76;
-            button->setBounds(commandRow.removeFromLeft(width));
-            commandRow.removeFromLeft(5);
-        }
-        bounds.removeFromTop(5);
-        auto importRow = bounds.removeFromTop(32);
-        for (auto* button : {&importButton_, &addMonoTrack_,
-                             &addStereoTrack_, &deleteTrack_,
-                             &moveTrackUp_, &moveTrackDown_}) {
-            button->setBounds(importRow.removeFromLeft(
-                button == &moveTrackUp_ || button == &moveTrackDown_ ? 125 : 140));
-            importRow.removeFromLeft(5);
-        }
-        bounds.removeFromTop(8);
-        resultLabel_.setBounds(bounds.removeFromBottom(26));
-        bounds.removeFromBottom(6);
-        timeline_.setBounds(bounds);
+        auto bounds=getLocalBounds().reduced(12,6);
+        auto item=[](auto& r,juce::Component& c,int w) {
+            c.setBounds(r.removeFromLeft(w).reduced(2,2));
+        };
+        auto top=bounds.removeFromTop(34);
+        item(top, brand_,136);
+        item(top,create_,55);
+        item(top,loadProjectButton_,62);
+        item(top,saveButton_,62);
+        item(top,saveAsButton_,86);
+        item(top,recover_,79);
+        audioSettingsButton_.setBounds(top.removeFromRight(112).reduced(2));
+        detailsButton_.setBounds(top.removeFromRight(112).reduced(2));
+        mixerButton_.setBounds(top.removeFromRight(88).reduced(2));
+        exportButton_.setBounds(top.removeFromRight(76).reduced(2));
+        midiButton_.setBounds(top.removeFromRight(62).reduced(2));
+        projectName_.setBounds(top);
+        auto tr=bounds.removeFromTop(38);
+        item(tr,playButton_,64); item(tr,pauseButton_,65); item(tr,stopButton_,61);
+        item(tr,recordButton_,96); item(tr,armButton_,85); item(tr,armSecond_,85);
+        item(tr,monitorButton_,118);
+        item(tr,monitorGain_,175);
+        item(tr,metronomeEnabled_,112); item(tr,metronomeLevel_,163);
+        bounds.removeFromTop(6);
+        auto time=bounds.removeFromTop(28);
+        inspect_.setBounds(time.removeFromRight(94).reduced(1,1));
+        pluginButton_.setBounds(time.removeFromRight(88).reduced(1,1));
+        transportLabel_.setBounds(time);
+        auto tools=bounds.removeFromTop(32);
+        item(tools,importButton_,106); item(tools,addMonoTrack_,88);
+        item(tools,addStereoTrack_,88); item(tools,addAux_,72);
+        item(tools,deleteTrack_,100); item(tools,moveTrackUp_,58); item(tools,moveTrackDown_,63);
+        item(tools,duplicateTrack_,101);
+        item(tools,undoButton_,147); item(tools,redoButton_,147);
+        item(tools,punch_,109);
+        auto loop=bounds.removeFromTop(31);
+        item(loop,bpm_,73); item(loop,tempo100_,110);
+        item(loop,bar_,56); item(loop,tempoChange_,123);
+        item(loop,signature_,53); item(loop,signatureChange_,120);
+        item(loop,startBarLabel_,72); item(loop,startBar_,54);
+        item(loop,endBarLabel_,66); item(loop,endBar_,54);
+        item(loop,applyLoop_,98); item(loop,loopEnabled_,105);
+        bounds.removeFromTop(7);
+        resultLabel_.setBounds(bounds.removeFromBottom(24));
+        statusLabel_.setBounds(bounds.removeFromBottom(22));
+        auto meters=bounds.removeFromBottom(22);
+        inputMeterLabel_.setBounds(meters.removeFromRight(336));
+        meterLabel_.setBounds(meters);
+        const auto diagnostic=detailsButton_.getToggleState();
+        const auto mixing=mixerButton_.getToggleState() && !diagnostic;
+        const auto inspecting=inspect_.getToggleState();
+        inspector_.setVisible(inspecting);
+        timeline_.setVisible(!mixing && !diagnostic && !inspecting);
+        mixer_.setVisible(mixing);
+        mixerButton_.setEnabled(!diagnostic);
+        for(auto* c:std::initializer_list<juce::Component*>{
+            &inputLatencyLabel_,&outputLatencyLabel_,&monitoringLatencyLabel_,&recordingPlacementLabel_,
+            &loopbackInstructionLabel_,&loopbackResultLabel_,&loopbackDetailLabel_,&loopbackTrialsLabel_,
+            &recordingOffset_,&loopbackInput_,&loopbackOutput_,&loopbackRun_,&loopbackCancel_})
+            c->setVisible(diagnostic);
+        if(diagnostic) {
+            auto latency=bounds.removeFromTop(30);
+            item(latency,inputLatencyLabel_,270); item(latency,outputLatencyLabel_,270);
+            monitoringLatencyLabel_.setBounds(latency);
+            auto offset=bounds.removeFromTop(30);
+            item(offset,recordingOffset_,215); recordingPlacementLabel_.setBounds(offset);
+            loopbackInstructionLabel_.setBounds(bounds.removeFromTop(32));
+            auto probe=bounds.removeFromTop(34);
+            item(probe,loopbackOutput_,280); item(probe,loopbackInput_,280);
+            item(probe,loopbackRun_,110); item(probe,loopbackCancel_,100);
+            loopbackResultLabel_.setBounds(bounds.removeFromTop(36));
+            loopbackDetailLabel_.setBounds(bounds.removeFromTop(30));
+            loopbackTrialsLabel_.setBounds(bounds);
+        } else if(mixing) {
+            mixer_.setBounds(bounds);
+            mixer_.update(application_.meterSnapshot());
+        } else if(inspecting) {
+            inspector_.setBounds(bounds);
+            inspector_.refresh(application_,timeline_.selectedTrackId());
+        } else timeline_.setBounds(bounds);
     }
 
 private:
@@ -495,12 +752,21 @@ private:
     }
 
     void updateHistoryControls() {
+        auto actionName=[](std::string_view command) {
+            auto text=juce::String(command.data(),command.size()).fromLastOccurrenceOf(".",false,false);
+            juce::String result;
+            for (auto c:text) {
+                if (juce::CharacterFunctions::isUpperCase(c)) result+=" ";
+                result+=juce::String::charToString(juce::CharacterFunctions::toLowerCase(c));
+            }
+            return result;
+        };
         const auto undo = application_.undoLabel();
         const auto redo = application_.redoLabel();
         undoButton_.setButtonText(undo.empty() ? "Undo" :
-                                  "Undo " + juce::String(undo.data(), undo.size()));
+                                  "Undo " + actionName(undo));
         redoButton_.setButtonText(redo.empty() ? "Redo" :
-                                  "Redo " + juce::String(redo.data(), redo.size()));
+                                  "Redo " + actionName(redo));
         undoButton_.setEnabled(application_.canUndo());
         redoButton_.setEnabled(application_.canRedo());
     }
@@ -556,39 +822,6 @@ private:
                     selected > 0 && selected <= loopbackOutput_.getNumItems() ? selected : 1,
                     juce::dontSendNotification);
         }
-        if (device.supportedBufferSizeFrames != displayedBufferSizes_) {
-            displayedBufferSizes_ = device.supportedBufferSizeFrames;
-            audioBuffer_.clear(juce::dontSendNotification);
-            for (const auto size : displayedBufferSizes_)
-                audioBuffer_.addItem("Audio Buffer: " + juce::String(size) + " samples",
-                                     static_cast<int>(audioBuffer_.getNumItems()) + 1);
-        }
-        auto selected = -1;
-        for (std::size_t index = 0; index < displayedBufferSizes_.size(); ++index) {
-            if (displayedBufferSizes_[index] == device.confirmedBufferSizeFrames) {
-                selected = static_cast<int>(index) + 1;
-                break;
-            }
-        }
-        audioBuffer_.setSelectedId(selected, juce::dontSendNotification);
-        const auto recordingPhase = application_.recordingPhase();
-        const auto recordingBusy = recordingPhase == audio::RecordingPhase::prepared ||
-                                   recordingPhase == audio::RecordingPhase::capturing ||
-                                   recordingPhase == audio::RecordingPhase::finalizing;
-        audioBuffer_.setEnabled(device.configurationAvailable &&
-                                !displayedBufferSizes_.empty() && !recordingBusy);
-        if (!device.configurationAvailable) {
-            audioBuffer_.setText("Audio Buffer: Unknown", juce::dontSendNotification);
-        } else if (selected <= 0) {
-            // A backend may negotiate an effective size that it does not list
-            // as directly selectable. Keep the two concepts distinct while
-            // making the certified physical value visible and leaving the
-            // reported choices available for the next request.
-            audioBuffer_.setText("Audio Buffer: " +
-                                     juce::String(device.confirmedBufferSizeFrames) + " samples",
-                                 juce::dontSendNotification);
-        }
-
         inputLatencyLabel_.setText(latencyText("Input Latency", device.inputLatencyFrames,
                                                 device.inputLatencyMilliseconds),
                                    juce::dontSendNotification);
@@ -645,7 +878,6 @@ private:
         loopbackOutput_.setEnabled(!loopback.busy() && device.configurationAvailable);
         loopbackRun_.setEnabled(ready);
         loopbackCancel_.setEnabled(loopback.busy());
-        audioBuffer_.setEnabled(audioBuffer_.isEnabled() && !loopback.busy());
         monitorButton_.setEnabled(!loopback.busy());
         monitorGain_.setEnabled(!loopback.busy());
         recordingOffset_.setEnabled(!loopback.busy());
@@ -710,6 +942,7 @@ private:
     }
 
     void chooseWav(std::optional<tracks::TrackId> track) {
+        if (stale_ || fileChooser_ || projectActions_.busy()) return;
         fileChooser_ = std::make_unique<juce::FileChooser>(
             "Select a WAV file", juce::File{}, "*.wav");
         constexpr auto flags = juce::FileBrowserComponent::openMode |
@@ -718,13 +951,7 @@ private:
         fileChooser_->launchAsync(flags, [safe, track](const juce::FileChooser& chooser) {
             if (!safe) return;
             const auto file = chooser.getResult();
-            if (file == juce::File{}) {
-                if (track) {
-                    safe->dispatch(commands::ImportAudioToTrack{{}, *track, {0}});
-                } else {
-                    safe->dispatch(commands::ImportAudioFile{{}, {0}});
-                }
-            } else {
+            if (file != juce::File{}) {
                 const auto fullPath = file.getFullPathName();
 #if JUCE_WINDOWS
                 const std::filesystem::path nativePath{fullPath.toWideCharPointer()};
@@ -744,30 +971,13 @@ private:
     }
 
     void chooseProject(bool save) {
-        fileChooser_ = std::make_unique<juce::FileChooser>(
-            save ? "Save VitaDAW project" : "Load VitaDAW project",
-            juce::File{}, "*.vitadaw");
-        const auto flags = (save ? juce::FileBrowserComponent::saveMode |
-                                      juce::FileBrowserComponent::warnAboutOverwriting
-                                 : juce::FileBrowserComponent::openMode) |
-                           juce::FileBrowserComponent::canSelectFiles;
-        juce::Component::SafePointer<AudioStatusComponent> safe{this};
-        fileChooser_->launchAsync(flags, [safe, save](const juce::FileChooser& chooser) {
-            if (!safe) return;
-            auto file = chooser.getResult();
-            if (file != juce::File{}) {
-                if (save) file = file.withFileExtension(".vitadaw");
-                const auto path = std::filesystem::path{file.getFullPathName().toStdString()};
-                if (save) safe->dispatch(commands::SaveProjectAs{path});
-                else safe->dispatch(commands::LoadProject{path, false});
-            }
-            juce::MessageManager::callAsync([safe] {
-                if (safe) safe->fileChooser_.reset();
-            });
-        });
+        if (save) projectActions_.saveAs();
+        else if (sessionAvailable()) projectActions_.open();
     }
 
     void showResult(const commands::CommandResult& result) {
+        resultLabel_.setColour(juce::Label::textColourId,result.status==commands::CommandStatus::accepted ?
+            juce::Colour{0xff89d7ca}:juce::Colour{0xffffa69f});
         const auto prefix = result.status == commands::CommandStatus::accepted
                                 ? juce::String{"OK: "}
                                 : juce::String{"Error: "};
@@ -778,59 +988,92 @@ private:
     }
 
     void dispatch(const commands::Command& command) {
+        if (stale_) return;
+        if (std::holds_alternative<commands::SaveProject>(command)) {
+            projectActions_.save();
+            return;
+        }
+        const bool barrier = std::holds_alternative<commands::AddBus>(command) ||
+            std::holds_alternative<commands::ImportAudioFile>(command) ||
+            std::holds_alternative<commands::ImportAudioToTrack>(command) ||
+            std::visit([](const auto& value) {
+                using T = std::decay_t<decltype(value)>;
+                return std::is_same_v<T,commands::SetTrackGain> || std::is_same_v<T,commands::SetTrackPan> ||
+                    std::is_same_v<T,commands::SetTrackMute> || std::is_same_v<T,commands::SetTrackSolo> ||
+                    std::is_same_v<T,commands::SetMasterGain> || std::is_same_v<T,commands::SetBusGain> ||
+                    std::is_same_v<T,commands::SetBusPan> || std::is_same_v<T,commands::SetBusMute> ||
+                    std::is_same_v<T,commands::SetBusSolo> || std::is_same_v<T,commands::SetBusOutputDestination> ||
+                    std::is_same_v<T,commands::SetTrackOutputDestination> || std::is_same_v<T,commands::AddTrackSend> ||
+                    std::is_same_v<T,commands::AddBusSend> || std::is_same_v<T,commands::RemoveSend> ||
+                    std::is_same_v<T,commands::SetSendLevel> || std::is_same_v<T,commands::SetSendMute>;
+            },command);
+        if (barrier && (application_.canUndo() || application_.canRedo()) &&
+            allowedRevision_!=application_.timelineRevision()) {
+            if (confirming_) return;
+            confirming_=true;
+            const auto revision=application_.timelineRevision();
+            juce::Component::SafePointer<AudioStatusComponent> safe{this};
+            juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::WarningIcon,
+                "This operation clears Undo and Redo",
+                "The audio files will stay intact. Continue with this change and clear edit history?",
+                "Apply change","Cancel",this,juce::ModalCallbackFunction::create([safe,command,revision](int result){
+                    if(!safe) return;
+                    safe->confirming_=false;
+                    if(result==1 && !safe->stale_ && revision==safe->application_.timelineRevision()) {
+                        safe->allowedRevision_=revision;
+                        safe->dispatch(command);
+                        if (safe) safe->allowedRevision_.reset();
+                    }
+                }));
+            return;
+        }
         const auto transportBefore = application_.transport();
         const auto result = dispatcher_.dispatch(command);
         if (std::holds_alternative<commands::Stop>(command))
             timeline_.stopCommandCompleted(transportBefore, result);
-        if (result.persistence.code == persistence::PersistenceCode::unsavedChanges) {
-            const auto path = std::get<commands::LoadProject>(command).path;
-            juce::Component::SafePointer<AudioStatusComponent> safe{this};
-            juce::AlertWindow::showAsync(
-                juce::MessageBoxOptions{}.withTitle("Unsaved project")
-                    .withMessage("Discard unsaved changes and load this project?")
-                    .withButton("Discard and Load").withButton("Cancel"),
-                [safe, path](int choice) {
-                    if (safe && choice == 1)
-                        safe->dispatch(commands::LoadProject{path, true});
-                });
-        }
-        if (result.persistence.code == persistence::PersistenceCode::savePathRequired)
-            chooseProject(true);
-        if (result.status == commands::CommandStatus::accepted &&
-            (std::holds_alternative<commands::LoadProject>(command) ||
-             std::holds_alternative<commands::ImportAudioFile>(command))) {
-            if (documentLoaded) documentLoaded();
-        } else {
-            timeline_.refreshModel(false);
-        }
+        timeline_.refreshModel(false);
         updateHistoryControls();
         showResult(result);
     }
 
     commands::ICommandDispatcher& dispatcher_;
     application::DawApplication& application_;
+    StudioStyle style_;
+    SessionInspector inspector_;
+    juce::TextButton inspect_{"Inspector"}, pluginButton_{"Plugins"};
+    std::unique_ptr<ExternalPluginWindow> external_;
     juce::Label statusLabel_, transportLabel_, meterLabel_, inputMeterLabel_, resultLabel_;
     juce::Label inputLatencyLabel_, outputLatencyLabel_, monitoringLatencyLabel_, recordingPlacementLabel_;
     juce::Label loopbackInstructionLabel_, loopbackResultLabel_, loopbackDetailLabel_,
         loopbackTrialsLabel_;
     TimelineComponent timeline_;
+    MixerPanel mixer_;
+    juce::TextButton create_{"New"}, recover_{"Recover"}, exportButton_{"Export"}, midiButton_{"MIDI"};
+    std::unique_ptr<InsertWindow> inserts_;
+    std::unique_ptr<ExportWindow> exports_;
+    std::unique_ptr<MidiEditorWindow> midi_;
+    juce::TextButton mixerButton_{"Mixer"}, detailsButton_{"Diagnostics"}, addAux_{"+ Aux"};
+    juce::Label brand_,projectName_;
+    juce::TextEditor bpm_,bar_,signature_;
     juce::TextButton importButton_{"Import WAV..."};
-    juce::TextButton addMonoTrack_{"+ Mono Track"};
-    juce::TextButton addStereoTrack_{"+ Stereo Track"};
+    juce::TextButton addMonoTrack_{"+ Mono"};
+    juce::TextButton addStereoTrack_{"+ Stereo"};
     juce::TextButton deleteTrack_{"Delete Track"};
-    juce::TextButton moveTrackUp_{"Move Track Up"};
-    juce::TextButton moveTrackDown_{"Move Track Down"};
+    juce::TextButton moveTrackUp_{"Up"};
+    juce::TextButton moveTrackDown_{"Down"};
     juce::TextButton playButton_{"Play"}, pauseButton_{"Pause"}, stopButton_{"Stop"};
+    juce::TextButton duplicateTrack_{"Copy track"},punch_{"Punch range"};
+    juce::TextButton armSecond_{"Arm 2"};
     juce::TextButton armButton_{"Arm Track"}, recordButton_{"Record"};
     juce::TextButton undoButton_{"Undo"}, redoButton_{"Redo"};
     juce::TextButton saveButton_{"Save"}, saveAsButton_{"Save As..."};
-    juce::TextButton loadProjectButton_{"Load Project..."};
-    juce::TextButton tempo100_{"Initial tempo: 100 BPM"};
-    juce::TextButton tempoChange_{"Add 60 BPM @ quarter 17"};
-    juce::TextButton signatureChange_{"Add 7/8 @ bar 9"};
+    juce::TextButton loadProjectButton_{"Open"};
+    juce::TextButton tempo100_{"Set start BPM"};
+    juce::TextButton tempoChange_{"BPM at bar"};
+    juce::TextButton signatureChange_{"Meter at bar"};
     juce::TextEditor startBar_, endBar_;
     juce::Label startBarLabel_, endBarLabel_;
-    juce::TextButton applyLoop_{"Apply Loop Range"};
+    juce::TextButton applyLoop_{"Set loop"};
     juce::ToggleButton loopEnabled_{"Enable Loop"};
     juce::ToggleButton metronomeEnabled_{"Metronome"};
     juce::Slider metronomeLevel_{juce::Slider::LinearHorizontal,
@@ -840,16 +1083,36 @@ private:
                               juce::Slider::TextBoxRight};
     juce::Slider recordingOffset_{juce::Slider::LinearHorizontal,
                                   juce::Slider::TextBoxRight};
-    juce::ComboBox audioBuffer_;
+    juce::TextButton audioSettingsButton_{"Audio setup"};
+    std::unique_ptr<AudioSettingsWindow> audioSettingsWindow_;
     juce::ComboBox loopbackInput_, loopbackOutput_;
     juce::TextButton loopbackRun_{"Run Test"}, loopbackCancel_{"Cancel"};
-    std::vector<std::uint32_t> displayedBufferSizes_;
     std::vector<std::string> displayedInputChannels_, displayedOutputChannels_;
     float inputPeakLeft_{};
     float inputPeakRight_{};
     audio::RecordingPhase displayedRecordingPhase_{audio::RecordingPhase::idle};
     std::unique_ptr<juce::FileChooser> fileChooser_;
+    std::uint64_t locatorRevision_{UINT64_MAX};
+    juce::String appliedRange_;
+    bool stale_{},confirming_{};
+    std::optional<std::uint64_t> allowedRevision_;
+    ProjectActions projectActions_{dispatcher_, application_,
+        [this](const auto& result) { showResult(result); },
+        [this] {
+            stale_=true;
+            setEnabled(false);
+            if (inserts_) inserts_->setVisible(false);
+            if (audioSettingsWindow_) audioSettingsWindow_->setVisible(false);
+            if (external_) external_->setVisible(false);
+            if (documentLoaded) documentLoaded();
+        }};
 };
+
+bool checkDesktopViews(commands::ICommandDispatcher& dispatcher,
+                       application::DawApplication& app, const juce::File& directory) {
+    AudioStatusComponent panel{dispatcher,app};
+    return panel.checkViews(directory);
+}
 
 MainWindow::MainWindow(const audio::AudioDeviceState& initialAudioState,
                        commands::ICommandDispatcher& commandDispatcher,
@@ -863,12 +1126,16 @@ MainWindow::MainWindow(const audio::AudioDeviceState& initialAudioState,
     content_->documentLoaded = [this] { rebuildPending_ = true; };
     content_->setAudioDeviceState(initialAudioState);
     setContentOwned(content_, true);
-    centreWithSize(1280, 820);
+    setResizeLimits(1110,630,8192,8192);
+    if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) centreWithSize(1250, 758);
+    else setBounds(0,0,1250,758);
     setResizable(true, false);
     setVisible(true);
 }
 
-void MainWindow::closeButtonPressed() { juce::JUCEApplicationBase::quit(); }
+void MainWindow::closeButtonPressed() { content_->requestQuit(); }
+void MainWindow::newProject() { content_->newProject(); }
+void MainWindow::recoverProject() { content_->recoverProject(); }
 
 void MainWindow::setAudioDeviceState(const audio::AudioDeviceState& state) {
     audioState_ = state;
@@ -886,6 +1153,7 @@ void MainWindow::setTransportState(const transport::TransportState& state,
         rebuildPending_ = false;
     }
     content_->setTransportState(state, projectSampleRate);
+    content_->serviceAutosave(autosave_);
 }
 
 void MainWindow::setMeterState(const mixer::MeterSnapshot& meters) {

@@ -3,6 +3,7 @@
 #include "vitadaw/commands/CommandDispatcher.h"
 #include "vitadaw/persistence/ProjectPersistence.h"
 #include "vitadaw/processors/GainProcessor.h"
+#include "vitadaw/processors/AudioPro.h"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <new>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -162,7 +164,7 @@ audio::ProcessingPlanSpecification specification(
     for (const auto& track : project.tracks()) {
         const auto* route = project.routing().findTrackRoute(track.id);
         result.tracks.push_back({track.id, mixer::prepare(track.mix),
-            route->destination, track.inserts, track.layout, track.clips});
+            route->destination, track.inserts, track.layout, track.clips, track.automation});
     }
     for (const auto& bus : project.routing().buses())
         result.buses.push_back({bus.id, mixer::prepare(bus.mix),
@@ -301,6 +303,256 @@ void applicationOperations() {
           app.project().tracks().size() == 1 &&
           app.project().tracks()[0].id == tracks::TrackId{3},
           "import after deleting the last track recreates one monotonic TrackId");
+    const auto existing = app.project().tracks()[0];
+    const auto sourceCount = app.project().sources().size();
+    check(dispatch.dispatch(commands::ImportAudioFile{"implicit.wav", {0}}).error ==
+              commands::CommandError::noTargetTrack,
+          "default import still requires a target in a populated project");
+    engine.failCommit = true;
+    check(dispatch.dispatch(commands::ImportAudioFile{"print.wav", {800}, true}).error ==
+              commands::CommandError::commitFailed &&
+          app.project().tracks().size() == 1 && app.project().tracks()[0] == existing &&
+          app.project().sources().size() == sourceCount,
+          "failed print does not leave an empty track or orphaned source");
+    check(dispatch.dispatch(commands::ImportAudioFile{"print.wav", {800}, true}).status ==
+              commands::CommandStatus::accepted &&
+          app.project().tracks().size() == 2 && app.project().tracks()[0] == existing &&
+          app.project().tracks()[1].clips.at(0).projectStart.value == 800 &&
+          app.project().sources().size() == sourceCount + 1,
+          "explicit print adds both the new track and its source transactionally");
+}
+
+void automationOperations() {
+    using namespace commands;
+    TestEngine engine;
+    application::DawApplication app{engine, timeline::SampleRate{48000.0}};
+    const auto ok = [&](const Command& command) {
+        check(app.handle(command).status == CommandStatus::accepted, "automation fixture command accepted");
+    };
+    ok(AddAudioTrack{"Automation"});
+    ok(ImportAudioToTrack{"mono.wav", {1}, {0}});
+    const SetTrackAutomation target{{1}, {-6.0F}, {1.0F}};
+    const SetTrackAutomation clear{{1}, {}, {}, true};
+    check(app.handle(target).status == CommandStatus::rejected, "locators required");
+    ok(SetLoopRangeMusical{{1025}, {2049}});
+    check(app.handle(SetTrackAutomation{{1}, {13}, {0}}).status == CommandStatus::rejected &&
+          app.handle(SetTrackAutomation{{1}, {0}, {1.1F}}).status == CommandStatus::rejected &&
+          app.handle(SetTrackAutomation{{1}, {std::numeric_limits<float>::quiet_NaN()}, {0}}).status ==
+              CommandStatus::rejected, "invalid target rejected");
+    const auto token = app.history().currentStateToken();
+    const auto* original = engine.active.get();
+    engine.failCommit = true;
+    check(app.handle(target).status == CommandStatus::rejected && !app.project().tracks()[0].automation &&
+          app.history().currentStateToken() == token && engine.active.get() == original,
+          "failed automation commit is atomic");
+    ok(target);
+    const auto ramp = app.project().tracks()[0].automation;
+    check(ramp && ramp->end.value == 3202 && ramp->pan.value == 1 && ramp->gain.value == -6 &&
+          engine.active->specification.tracks[0].automation == ramp &&
+          app.history().undoLabel() == "history.trackAutomation", "exact locator reaches prepared plan");
+    ok(Undo{});
+    check(!app.project().tracks()[0].automation, "undo removes ramp");
+    ok(Redo{});
+    check(app.project().tracks()[0].automation == ramp, "redo restores ramp");
+    ok(SetLoopRangeMusical{{0},{4096}});
+    check(app.project().tracks()[0].automation == ramp, "locator edit does not move automation");
+    ok(Play{});
+    check(app.handle(clear).status == CommandStatus::rejected, "automated plan locked during playback");
+    ok(Stop{});
+    ok(clear);
+    check(!app.project().tracks()[0].automation, "clear removes target");
+    ok(Undo{});
+    check(app.project().tracks()[0].automation == ramp, "undo restores cleared target");
+    const auto encoded = persistence::serializeProject(app.project(), "/tmp/synthetic.vitadaw");
+    const auto restored = persistence::deserializeProject(encoded.bytes);
+    check(encoded.result.success() && restored.result.success() &&
+          restored.project->tracks()[0].automation == ramp, "automation round-trip");
+    auto invalid = encoded.bytes;
+    const auto offset = invalid.find(R"("endFrame": "3202")");
+    check(offset != std::string::npos, "stored frame found");
+    invalid.replace(offset, std::string(R"("endFrame": "3202")").size(), R"("endFrame": "0")");
+    check(!persistence::deserializeProject(invalid).result.success(), "zero-length ramp refused");
+    std::vector<float> pcm(48000, 0.125F);
+    const audio::PreparedSourceView source{
+        {1}, {{pcm.data(), nullptr}}, 1, {pcm.size()}, timeline::SampleRate{48000},
+        media::AudioChannelLayout::mono};
+    check(renderFirstSample(*restored.project, source) > 0, "restored automation allocates nothing in callback");
+}
+
+void duplicateTrackOperations() {
+    using namespace commands;
+    using Tap = routing::SendTapPoint;
+    TestEngine engine;
+    application::DawApplication app{engine, timeline::SampleRate{48000}};
+    const auto ok = [&](Command command) {
+        const auto result = app.handle(command);
+        if (result.status != CommandStatus::accepted) std::cerr << result.message << '\n';
+        check(result.status == CommandStatus::accepted, "track duplication fixture");
+    };
+    ok(AddAudioTrack{"Signal"});
+    ok(AddAudioTrack{"Stereo", media::AudioChannelLayout::stereo});
+    ok(ImportAudioToTrack{"signal.wav", {1}, {0}});
+    ok(EditRegionGain{{{1}}, EditRegionGain::Mode::fadeOut, 1000});
+    ok(DuplicateClip{{1}, {48000}});
+    ok(AddBus{"Group"});
+    ok(AddBus{"Return"});
+    ok(SetTrackOutputDestination{{1}, routing::OutputDestination::toBus({1})});
+    ok(AddTrackSend{{1}, {2}, Tap::preFaderPrePan, {-12}});
+    ok(AddBusSend{{1}, {2}, Tap::postFaderPostPan, {-18}});
+    ok(AddTrackSend{{1}, {2}, Tap::postFaderPostPan, {-9}});
+    ok(SetSendMute{{3}, true});
+    ok(SetTrackGain{{1}, {-3}});
+    ok(SetTrackPan{{1}, {-0.25F}});
+    ok(SetTrackSolo{{1}, true});
+    ok(AddProcessor{tracks::TrackId{1}, {processors::internalGainProcessorType}});
+    ok(SetProcessorParameter{{1}, processors::gainParameterId, -6.0F});
+    ok(AddProcessor{tracks::TrackId{1}, {processors::gainer80Type}});
+    ok(SetProcessorBypass{{2}, true});
+    ok(SetTrackRecordArmed{{1}, true});
+    const auto duplicate = AddAudioTrack::duplicate({1});
+    const auto base = app.project().captureTrackHistoryState({1});
+    const auto oldPlan = engine.active.get();
+    const auto oldToken = app.history().currentStateToken();
+    const auto oldData = app.project().documentData();
+    const auto originalBytes = persistence::serializeProject(app.project(), "/tmp/synthetic.vitadaw");
+    check(base.has_value() && originalBytes.result.success(), "track copy baseline");
+    check(app.handle(AddAudioTrack::duplicate({0})).error == CommandError::trackNotFound &&
+          app.handle(AddAudioTrack::duplicate({777})).error == CommandError::trackNotFound,
+          "invalid source cannot silently create an empty track");
+    ok(Play{});
+    check(app.handle(duplicate).error == CommandError::transportMustBeStopped,
+          "cannot duplicate during playback");
+    ok(Stop{});
+    engine.failPreparation = true;
+    check(app.handle(duplicate).error == CommandError::preparationFailed,
+          "failed audio plan rejects track copy");
+    engine.failCommit = true;
+    // Structural operations share preparationFailed for either stage. Verify
+    // the injected failure was actually consumed at the commit boundary.
+    const auto rejected = app.handle(duplicate);
+    check(rejected.status == CommandStatus::rejected && rejected.error == CommandError::preparationFailed &&
+          !engine.failCommit && app.history().currentStateToken() == oldToken && engine.active.get() == oldPlan &&
+          persistence::serializeProject(app.project(), "/tmp/synthetic.vitadaw").bytes == originalBytes.bytes,
+          "failed copy preserves audio, history, document and ID counters");
+
+    std::vector<float> pcm(48000, 0.125F);
+    const audio::PreparedSourceView source{
+        {1}, {{pcm.data(), nullptr}}, 1, {pcm.size()}, timeline::SampleRate{48000},
+        media::AudioChannelLayout::mono};
+    const auto signal = renderFirstSample(app.project(), source);
+    ok(duplicate);
+    const auto copied = app.project().captureTrackHistoryState({3});
+    check(copied && copied->trackIndex == 1 && app.project().tracks()[2].id == tracks::TrackId{2} &&
+          copied->track.name == "Signal copy" && app.project().sources().size() == 1 &&
+          app.armedTrack() == tracks::TrackId{1} && !app.session().secondArmedTrack &&
+          app.project().captureTrackHistoryState({1}) == base,
+          "copy sits next to source and reuses media without arming another input");
+    auto expected = *base;
+    expected.trackIndex = 1;
+    expected.track.id = {3};
+    expected.track.name = "Signal copy";
+    expected.routeIndex = 2;
+    expected.route.track = {3};
+    expected.track.clips[0].id = {3};
+    expected.track.clips[1].id = {4};
+    expected.track.inserts.processors[0].id = {3};
+    expected.track.inserts.processors[1].id = {4};
+    for (std::size_t n = 0; n < expected.sends.size(); ++n) {
+        expected.sends[n].index = 3 + n;
+        expected.sends[n].route.source = tracks::TrackId{3};
+        expected.sends[n].route.id = {4 + n};
+    }
+    check(*copied == expected && app.project().routing().sends()[1] == oldData.routing.sends[1],
+          "copy clones envelopes, mixer, inserts, sends and routing with independent IDs");
+    check(signal > 0 && std::abs(renderFirstSample(app.project(), source) - 2 * signal) < 1e-6F,
+          "duplicate adds a second real, matched signal through inserts and buses");
+    const auto encoded = persistence::serializeProject(app.project(), "/tmp/duplicate.vitadaw");
+    const auto restored = persistence::deserializeProject(encoded.bytes);
+    check(encoded.result.success() && restored.result.success() &&
+          restored.project->captureTrackHistoryState({3}) == copied &&
+          restored.project->sources().size() == 1, "full duplicate persists, media shared");
+    ok(Undo{});
+    check(app.history().currentStateToken() == oldToken && !app.project().findTrack({3}) &&
+          app.project().tracks() == oldData.tracks && app.project().routing().sends() == oldData.routing.sends &&
+          renderFirstSample(app.project(), source) == signal, "one undo restores the exact mix");
+    ok(Redo{});
+    check(app.project().captureTrackHistoryState({3}) == copied,
+          "one redo restores the exact track, its placement and identities");
+    ok(SetProcessorParameter{{3}, processors::gainParameterId, -12.0F});
+    ok(SetSendMute{{4}, true});
+    ok(SetTrackMute{{3}, true});
+    ok(MoveClip{{3}, {100}});
+    check(app.project().captureTrackHistoryState({1}) == base, "copy edits never change original");
+    ok(AddAudioTrack::duplicate({2}));
+    check(app.project().tracks().back().layout == media::AudioChannelLayout::stereo &&
+          app.project().tracks().back().clips.empty(), "copy empty stereo track");
+
+    for (unsigned kind = 0; kind < 4; ++kind) {
+        auto document = oldData;
+        auto& next = kind == 0 ? document.nextTrackId.value : kind == 1 ? document.nextClipId.value :
+                     kind == 2 ? document.nextProcessorId.value : document.routing.nextSendId.value;
+        next = std::numeric_limits<std::uint64_t>::max() - (kind == 0 ? 0 : 1);
+        auto exhausted = project::ProjectState::fromDocumentData(std::move(document));
+        check(exhausted && !exhausted->duplicateAudioTrack({1}).isValid() &&
+              exhausted->tracks() == oldData.tracks && exhausted->routing().sends() == oldData.routing.sends,
+              "counter exhaustion rejects duplicate without allocating partial project IDs");
+    }
+}
+
+void markerOperations() {
+    TestEngine engine;
+    application::DawApplication app{engine, timeline::SampleRate{48000.0}};
+    commands::CommandDispatcher dispatcher{app};
+    using Marker = timeline::Marker;
+    const auto add = [&](Marker m, bool remove = false) {
+        return dispatcher.dispatch(commands::EditMarker{std::move(m), remove});
+    };
+    const auto success = commands::CommandStatus::accepted;
+    const Marker first{{0}, "Inicio"}, second{{24000}, "Revisión A"};
+    check(add(second).status == success && add(first).status == success &&
+          app.project().markers() == std::vector<Marker>{first, second} && app.session().dirty(),
+          "markers insert in canonical sample order and dirty the project");
+    const auto revision = app.timelineRevision();
+    check(add(first).status != success && add({{1}, " "}).status != success &&
+          add({{1}, "a\nb"}).status != success && add({{-1}, "Bad"}).status != success &&
+          add({{0}, "Wrong"}, true).status != success &&
+          add({{1}, std::string(129, 'a')}).status != success &&
+          add({{1}, std::string(1, char(255))}).status != success &&
+          revision == app.timelineRevision(),
+          "duplicate, invalid or stale markers are rejected before publication");
+    check(dispatcher.dispatch(commands::SeekToProjectFrame{second.frame}).status == success &&
+          app.transport().position == second.frame && app.timelineRevision() == revision,
+          "marker seek uses existing transport and leaves history untouched");
+    check(add(first, true).status == success &&
+          dispatcher.dispatch(commands::Undo{}).status == success &&
+          app.project().markers().front() == first &&
+          dispatcher.dispatch(commands::Redo{}).status == success &&
+          app.project().markers() == std::vector<Marker>{second} &&
+          dispatcher.dispatch(commands::Undo{}).status == success &&
+          app.transport().position == second.frame && engine.preparations == 0,
+          "marker undo/redo never rebuilds DSP or rewinds transport");
+    const auto path = "/tmp/vitadaw-markers.vitadaw";
+    const auto encoded = persistence::serializeProject(app.project(), path);
+    const auto restored = persistence::deserializeProject(encoded.bytes);
+    check(encoded.result.success() && restored.result.success() &&
+          encoded.bytes.find(R"("schemaVersion": 4)") != std::string::npos &&
+          restored.project->markers() == app.project().markers() &&
+          persistence::serializeProject(*restored.project, path).bytes == encoded.bytes,
+          "marker round trip and stable schema v4");
+    auto malformed = encoded.bytes;
+    malformed.replace(malformed.find(R"("24000")"), 7, R"("0")");
+    check(!persistence::deserializeProject(malformed).result.success(),
+          "duplicate marker anchors fail loading");
+    auto data = app.project().documentData();
+    std::reverse(data.markers.begin(), data.markers.end());
+    check(!project::ProjectState::fromDocumentData(std::move(data)), "unsorted markers rejected");
+    for (std::size_t i = 2; i < timeline::maximumMarkers; ++i)
+        check(add({{std::int64_t(i)}, "Label"}).status == success, "fill marker limit");
+    check(add({{50000}, "Too many"}).error == commands::CommandError::capacityExceeded &&
+          app.project().markers().size() == timeline::maximumMarkers, "marker capacity");
+    check(dispatcher.dispatch(commands::Play{}).status == success &&
+          add(second, true).error == commands::CommandError::transportMustBeStopped,
+          "marker edit rejected during playback");
 }
 
 void moveAndFailureOperations() {
@@ -836,6 +1088,9 @@ void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); 
 
 int main() {
     applicationOperations();
+    automationOperations();
+    duplicateTrackOperations();
+    markerOperations();
     moveAndFailureOperations();
     certifiedTemporalBoundaryOperations();
     arrangeEditingIIBatchOperations();

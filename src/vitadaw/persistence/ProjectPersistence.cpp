@@ -1,5 +1,6 @@
 #include "vitadaw/persistence/ProjectPersistence.h"
 #include "vitadaw/processors/GainProcessor.h"
+#include "vitadaw/processors/AudioPro.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -51,7 +52,7 @@ struct Invalid { PersistenceCode code; std::string pointer; };
 [[noreturn]] void invalid(std::string pointer, PersistenceCode code = PersistenceCode::schemaValidationFailed) {
     // Only publish locations we can name exactly. Leaf validation without a
     // tracked document path deliberately leaves optional JSON Pointer absent.
-    constexpr std::array<std::string_view, 11> roots{"format", "schemaVersion", "writerAppVersion",
+    constexpr std::array<std::string_view, 12> roots{"markers", "format", "schemaVersion", "writerAppVersion",
         "projectSettings", "nextIds", "sources", "tracks", "routing", "buses", "sends", "master"};
     if (!pointer.empty() && std::find(roots.begin(), roots.end(), pointer) != roots.end()) pointer.insert(0, "/");
     else pointer.clear();
@@ -130,11 +131,12 @@ processors::InsertChain chain(const J& j) {
         fields(entry,{"id","typeId","bypassed","parameters","serializedState"});
         processors::ProcessorState p;
         p.id={integer(entry.at("id"))}; p.type={string(entry.at("typeId"))};
-        if (p.type.identifier != processors::internalGainProcessorType)
+        const auto schema = processors::audioProParameters(p.type.identifier);
+        if (p.type.identifier != processors::internalGainProcessorType && schema.empty())
             invalid("typeId",PersistenceCode::processorUnavailable);
         p.bypassed=boolean(entry.at("bypassed"));
         if (string(entry.at("serializedState"))!="") invalid("serializedState");
-        array(entry.at("parameters"),1);
+        array(entry.at("parameters"),schema.empty() ? 1 : schema.size());
         for (const auto& parameter : entry.at("parameters")) {
             fields(parameter,{"id","value"});
             const auto id=integer(parameter.at("id"));
@@ -217,7 +219,7 @@ struct Guard : nlohmann::json_sax<J> {
         const auto limit=lastKey=="tracks" ? 256u : lastKey=="sources" ? 2048u :
             lastKey=="clips" ? 4096u : lastKey=="buses" ? 64u : lastKey=="sends" ? 1024u :
             lastKey=="tempoEvents" || lastKey=="signatureEvents" ? 4096u :
-            lastKey=="inserts" ? 16u : lastKey=="parameters" ? 1u : 32768u;
+            lastKey=="inserts" ? 16u : lastKey=="parameters" ? processors::maximumAudioProParameters : 32768u;
         levels.push_back({false,{},0,limit}); return true;
     }
     bool end_array() override {levels.pop_back();return true;}
@@ -248,7 +250,7 @@ void migrate(J& root) {
     if (!root.contains("schemaVersion") || !root.at("schemaVersion").is_number_unsigned()) invalid("schemaVersion");
     auto version=root.at("schemaVersion").get<std::uint64_t>();
     if (!version || version>ProjectDocument::currentSchemaVersion) invalid("schemaVersion",PersistenceCode::unsupportedSchema);
-    while (version<ProjectDocument::currentSchemaVersion) {
+    while (version<3) {
         if (version-1>=migrations.size()) invalid("schemaVersion",PersistenceCode::unsupportedSchema);
         migrations[version-1](root); ++version;
     }
@@ -261,15 +263,25 @@ ProjectDocument decode(const J& root) {
     else if (version == 2)
         fields(root,{"format","schemaVersion","projectSettings","nextIds","sources","tracks","routing","buses","sends","master","musicalTime"},
                {"writerAppVersion"});
-    else if (version == 3)
+    else if (version == 3 || version == 4)
         fields(root,{"format","schemaVersion","projectSettings","nextIds","sources","tracks","routing","buses","sends","master","musicalTime","loopRange"},
-               {"writerAppVersion"});
+               {"writerAppVersion","markers"});
     else invalid("schemaVersion",PersistenceCode::unsupportedSchema);
     if (string(root.at("format"))!="VitaDAWProject") invalid("format");
     ProjectDocument doc;
     doc.schemaVersion=version;
     if (root.contains("writerAppVersion")) doc.writerAppVersion=string(root.at("writerAppVersion"));
     auto& data=doc.model;
+    if (root.contains("markers")) {
+        if (version != 4) invalid("markers");
+        array(root.at("markers"), timeline::maximumMarkers);
+        for (const auto& m : root.at("markers")) {
+            fields(m, {"frame", "name"});
+            const auto frame = integer(m.at("frame"), true);
+            if (frame > std::uint64_t(timeline::maximumSupportedProjectFrame().value)) invalid("markers");
+            data.markers.push_back({{static_cast<std::int64_t>(frame)}, string(m.at("name"))});
+        }
+    }
     if (version >= 2) {
         const auto& m=root.at("musicalTime");
         fields(m,{"ppq","nextTempoEventId","nextTimeSignatureEventId","tempoEvents","signatureEvents"});
@@ -326,19 +338,38 @@ ProjectDocument decode(const J& root) {
     array(root.at("tracks"),256);
     std::size_t totalClips{};
     for (const auto& t:root.at("tracks")) {
-        fields(t,{"id","name","layout","clips","mix","inserts"});
+        fields(t,{"id","name","layout","clips","mix","inserts"},{"automation"});
         tracks::AudioTrack track;
         track.id={integer(t.at("id"))}; track.name=string(t.at("name")); track.layout=layout(t.at("layout"));
         const auto& mix=t.at("mix"); fields(mix,{"gainDb","pan","muted","solo"});
         track.mix={{real(mix.at("gainDb"))},{real(mix.at("pan"))},boolean(mix.at("muted")),boolean(mix.at("solo"))};
+        if (t.contains("automation")) {
+            if (version != 4) invalid("automation");
+            const auto& a = t.at("automation");
+            fields(a, {"endFrame","gainDb","pan"});
+            const auto end = integer(a.at("endFrame"));
+            if (end > static_cast<std::uint64_t>(timeline::maximumSupportedProjectFrame().value))
+                invalid("automation");
+            track.automation = mixer::TrackAutomation{{static_cast<std::int64_t>(end)},
+                {real(a.at("gainDb"))},{real(a.at("pan"))}};
+            if (!track.automation->isValid()) invalid("automation");
+        }
         track.inserts=chain(t.at("inserts")); array(t.at("clips"),4096);
         totalClips+=t.at("clips").size(); if(totalClips>32768) invalid("clips",PersistenceCode::capacityExceeded);
         for (const auto& c:t.at("clips")) {
-            fields(c,{"id","sourceId","projectStartFrames","durationProjectFrames","sourceOffsetFrames"});
+            if (version == 4) fields(c,{"id","sourceId","projectStartFrames","durationProjectFrames","sourceOffsetFrames","envelope"});
+            else fields(c,{"id","sourceId","projectStartFrames","durationProjectFrames","sourceOffsetFrames"});
             const auto start=integer(c.at("projectStartFrames"),true);
             if(start>INT64_MAX) invalid("projectStartFrames");
             track.clips.push_back({{integer(c.at("id"))},{integer(c.at("sourceId"))},
                 {static_cast<std::int64_t>(start)},{number(c.at("durationProjectFrames"))},{number(c.at("sourceOffsetFrames"))}});
+            if (version == 4 && !c.at("envelope").is_null()) {
+                const auto& env = c.at("envelope");
+                fields(env,{"length","offset","in","out","startGain","endGain"});
+                if (number(env.at("length")) <= 0) invalid("envelope");
+                track.clips.back().envelope = {number(env.at("length")),number(env.at("offset")),
+                    number(env.at("in")),number(env.at("out")),real(env.at("startGain")),real(env.at("endGain"))};
+            }
         }
         data.tracks.push_back(std::move(track));
     }
@@ -379,6 +410,11 @@ J encode(ProjectDocument doc,const std::filesystem::path& path) {
         {"nextIds",{{"track",std::to_string(d.nextTrackId.value)},{"source",std::to_string(d.nextSourceId.value)},
         {"clip",std::to_string(d.nextClipId.value)},{"bus",std::to_string(d.routing.nextBusId.value)},
         {"send",std::to_string(d.routing.nextSendId.value)},{"processorInstance",std::to_string(d.nextProcessorId.value)}}}};
+    if (!d.markers.empty()) {
+        auto& markers = root["markers"] = J::array();
+        for (const auto& m : d.markers)
+            markers.push_back({{"frame", std::to_string(m.frame.value)}, {"name", m.name}});
+    }
     const auto& map=d.musicalTime;
     J tempos=J::array(), signatures=J::array();
     // Validated maps have unique anchors in ascending order (therefore canonical).
@@ -401,11 +437,21 @@ J encode(ProjectDocument doc,const std::filesystem::path& path) {
     for(auto& t:d.tracks) {
         J clips=J::array();
         std::sort(t.clips.begin(),t.clips.end(),[](const auto& a,const auto& b){return a.projectStart.value==b.projectStart.value ? a.id<b.id:a.projectStart.value<b.projectStart.value;});
-        for(const auto& c:t.clips) clips.push_back({{"id",std::to_string(c.id.value)},{"sourceId",std::to_string(c.source.value)},
+        for(const auto& c:t.clips) { clips.push_back({{"id",std::to_string(c.id.value)},{"sourceId",std::to_string(c.source.value)},
             {"projectStartFrames",std::to_string(c.projectStart.value)},{"durationProjectFrames",c.duration.value},{"sourceOffsetFrames",c.sourceOffset.value}});
+            if (doc.schemaVersion == 4) {
+                const auto& e = c.envelope;
+                clips.back()["envelope"] = e.length == 0 ? J(nullptr) :
+                    J{{"length",e.length},{"offset",e.offset},{"in",e.fadeIn},{"out",e.fadeOut},
+                      {"startGain",e.startGain},{"endGain",e.endGain}};
+            }
+        }
         root["tracks"].push_back({{"id",std::to_string(t.id.value)},{"name",t.name},{"layout",layoutName(t.layout)},
             {"clips",std::move(clips)},{"inserts",chain(t.inserts)},
             {"mix",{{"gainDb",t.mix.gain.value},{"pan",t.mix.pan.value},{"muted",t.mix.muted},{"solo",t.mix.solo}}}});
+        if (t.automation)
+            root["tracks"].back()["automation"] = J{{"endFrame",std::to_string(t.automation->end.value)},
+                {"gainDb",t.automation->gain.value},{"pan",t.automation->pan.value}};
     }
     J routes=J::array();
     std::sort(d.routing.trackRoutes.begin(),d.routing.trackRoutes.end(),[](auto a,auto b){return a.track<b.track;});
@@ -446,7 +492,13 @@ SerializationResult serializeProject(const project::ProjectState& project,const 
         if(!path.is_absolute()) return {{PersistenceCode::schemaValidationFailed,PersistencePhase::validate},{}};
         auto data=project.documentData();
         if(!project::ProjectState::fromDocumentData(data)) return {{PersistenceCode::semanticValidationFailed,PersistencePhase::validate},{}};
-        DocumentTree tree{encode({ProjectDocument::currentSchemaVersion,"0.7.1",std::move(data)},path)};
+        unsigned version = data.markers.empty() ? 3 : ProjectDocument::currentSchemaVersion;
+        for (const auto& track : data.tracks) {
+            if (track.automation) version=ProjectDocument::currentSchemaVersion;
+            for (const auto& c : track.clips)
+                if (c.envelope.length > 0) version=ProjectDocument::currentSchemaVersion;
+        }
+        DocumentTree tree{encode({version,VITADAW_VERSION,std::move(data)},path)};
         auto& root=tree.value;
         // Explicit schema validation on Save also catches unsupported media fields.
         static_cast<void>(decode(root));

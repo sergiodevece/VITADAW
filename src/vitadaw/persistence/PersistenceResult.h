@@ -9,7 +9,7 @@ enum class PersistenceCode {
     unsupportedSchema, schemaValidationFailed, semanticValidationFailed,
     missingMedia, mediaChanged, processorUnavailable, preparationFailed,
     atomicReplaceFailed, durabilityUncertain, fileTooLarge, capacityExceeded,
-    unsavedChanges, transportMustBeStopped, ioError, unsupportedBackend
+    unsavedChanges, transportMustBeStopped, ioError, unsupportedBackend, destinationExists
 };
 enum class PersistencePhase { none, read, parse, migrate, validate, media, prepare,
     tempCreate, write, flush, replace, durability, commit };
@@ -17,7 +17,7 @@ inline const char* codeName(PersistenceCode code) noexcept {
     constexpr const char* names[]{"success", "savePathRequired", "fileNotFound", "permissionDenied", "parseError",
         "unsupportedSchema", "schemaValidationFailed", "semanticValidationFailed", "missingMedia", "mediaChanged",
         "processorUnavailable", "preparationFailed", "atomicReplaceFailed", "durabilityUncertain", "fileTooLarge",
-        "capacityExceeded", "unsavedChanges", "transportMustBeStopped", "ioError", "unsupportedBackend"};
+        "capacityExceeded", "unsavedChanges", "transportMustBeStopped", "ioError", "unsupportedBackend", "destinationExists"};
     return names[static_cast<unsigned>(code)];
 }
 struct PersistenceResult {

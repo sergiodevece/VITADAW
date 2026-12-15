@@ -78,6 +78,7 @@ public:
     [[nodiscard]] audio::OfflineRenderResult renderOffline(
         const audio::OfflineRenderRequest&,
         audio::OfflineRenderCallbacks = {}) override;
+    [[nodiscard]] audio::ExportSnapshot captureExport(std::string& error) const override;
     [[nodiscard]] audio::WavExportResult exportWav(
         const audio::WavExportRequest&,
         audio::OfflineRenderCallbacks = {}) override;
@@ -90,6 +91,9 @@ public:
         const audio::ProcessingPlanSpecification& specification,
         media::SourceId source,
         audio::PreparedAudioFilePtr preparedAudio) override;
+    [[nodiscard]] audio::PairedRecordingFiles splitStereoTake(audio::PreparedAudioFilePtr) override;
+    [[nodiscard]] audio::StructuralPlanPreparationResult prepareProcessingPlanWithSources(
+        const audio::ProcessingPlanSpecification&, std::vector<audio::PreparedSourceAudio>) override;
     [[nodiscard]] bool commitPreparedProcessingPlan(
         audio::PreparedProcessingPlanChangePtr prepared,
         audio::AudioFileCommitAction modelCommit) noexcept override;
@@ -144,6 +148,11 @@ public:
     [[nodiscard]] bool trySetMonitorGain(audio::MonitorGainDb) noexcept override;
     [[nodiscard]] audio::AudioDeviceBufferChangeResult setAudioBufferSize(
         std::size_t) override;
+    [[nodiscard]] audio::AudioDeviceConfigurationReadModel audioDeviceConfiguration() override;
+    [[nodiscard]] audio::AudioDeviceCapabilities audioDeviceCapabilities(
+        const std::string&, const std::string&) override;
+    [[nodiscard]] audio::AudioDeviceConfigurationChangeResult applyAudioDeviceConfiguration(
+        const audio::AudioDeviceConfiguration&) override;
     [[nodiscard]] audio::DeviceLatencyReadModel deviceLatencyReadModel() const override;
     [[nodiscard]] audio::LoopbackLatencyControlResult startLoopbackLatencyTest(
         audio::LoopbackLatencyRequest) override;
@@ -168,6 +177,10 @@ public:
     void confirmRecordingCommit() noexcept override;
 
 private:
+    [[nodiscard]] audio::AudioDeviceConfigurationChangeResult reconfigureAudioDevice(
+        const juce::AudioDeviceManager::AudioDeviceSetup&, bool explicitSelection);
+    void invalidateLoopbackCalibration();
+    std::string explicitInputDeviceName_;
     friend class PersistenceIntegrationAccess; // Hardware-free test harness only.
     friend class MonitoringIntegrationAccess; // Hardware-free lifecycle tests only.
     friend class AudioExportIntegrationAccess; // Hardware-free export tests only.
@@ -196,6 +209,9 @@ private:
         bool failPublication{};
         bool failDirectorySync{};
     };
+    [[nodiscard]] static audio::WavExportResult exportSnapshot(
+        const OfflineRenderSnapshot&, const WavExportFaultInjection&,
+        const audio::WavExportRequest&, audio::OfflineRenderCallbacks);
     struct RecoveryMetadataStatus {
         bool available{};
         std::string warning;
@@ -216,6 +232,18 @@ private:
         juce::BigInteger activeInputChannels;
         juce::BigInteger activeOutputChannels;
     };
+    struct ReconnectRoute {
+        DeviceConfigurationCheckpoint device;
+        juce::String inputIdentity;
+        juce::String outputIdentity;
+        std::uint64_t generation{};
+    };
+    void rememberCertifiedRoute(juce::AudioIODevice&);
+    void observeRemoval();
+    [[nodiscard]] audio::AudioDeviceConfigurationChangeResult reconnect(bool manual);
+    std::optional<ReconnectRoute> lastRoute_;
+    bool reconnectPending_{};
+    bool attemptedSinceArrival_{};
     struct LoopbackConfigurationCheckpoint {
         DeviceConfigurationCheckpoint device;
         audio::RealtimeAudioEngine::TemporalCheckpoint temporal;
@@ -299,7 +327,6 @@ private:
     std::optional<FileIdentity> recordingPublishedIdentity_;
     audio::RecordingSessionId nextRecordingSession_{1};
     std::uint64_t nextRecordingTemporaryNonce_{1};
-    std::uint64_t nextExportTemporaryNonce_{1};
     bool recordingWriterFailed_{};
     // Last observed progress of the active take: its session, its phase
     // (prepared until the first callback begins it), its accepted-frame count,

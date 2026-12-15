@@ -2,6 +2,7 @@
 
 #include "vitadaw/audio/RealtimeTransportExchange.h"
 #include "vitadaw/audio/AudioDeviceState.h"
+#include "vitadaw/audio/AudioDeviceConfiguration.h"
 #include "vitadaw/audio/InputMonitoring.h"
 #include "vitadaw/audio/LoopbackLatency.h"
 #include "vitadaw/audio/OfflineRenderer.h"
@@ -55,6 +56,11 @@ public:
 };
 
 using PreparedAudioFilePtr = std::unique_ptr<PreparedAudioFile>;
+
+struct PairedRecordingFiles {
+    PreparedAudioFilePtr first, second;
+    std::string errorMessage;
+};
 
 struct RecordingFinalizationResult {
     PreparedAudioFilePtr prepared;
@@ -151,6 +157,17 @@ struct AudioFileCommitAction {
 class IAudioEngineControl {
 public:
     virtual ~IAudioEngineControl() = default;
+    [[nodiscard]] virtual AudioDeviceConfigurationReadModel audioDeviceConfiguration() {
+        return {};
+    }
+    [[nodiscard]] virtual AudioDeviceCapabilities audioDeviceCapabilities(
+        const std::string&, const std::string&) {
+        return {{}, {}, 0, 0, "Audio device selection is not supported"};
+    }
+    [[nodiscard]] virtual AudioDeviceConfigurationChangeResult applyAudioDeviceConfiguration(
+        const AudioDeviceConfiguration&) {
+        return {false, "Audio device selection is not supported"};
+    }
     // Device configuration is a synchronous control-side transaction. It must
     // never be routed through the bounded RT command queue.
     [[nodiscard]] virtual AudioDeviceBufferChangeResult setAudioBufferSize(
@@ -224,6 +241,17 @@ public:
         media::SourceId,
         PreparedAudioFilePtr) {
         return {nullptr, "Prepared source import is not supported"};
+    }
+    // Control-side split of a verified, complete two-input take. Both mono
+    // resources join the same processing plan, history entry and model commit.
+    [[nodiscard]] virtual PairedRecordingFiles splitStereoTake(PreparedAudioFilePtr) {
+        return {nullptr, nullptr, "Dual mono capture is unavailable"};
+    }
+    [[nodiscard]] virtual StructuralPlanPreparationResult prepareProcessingPlanWithSources(
+        const ProcessingPlanSpecification& plan, std::vector<PreparedSourceAudio> sources) {
+        if (sources.size() == 1)
+            return prepareProcessingPlanWithAudio(plan, sources[0].id, std::move(sources[0].audio));
+        return {nullptr, "Simultaneous source import is unavailable"};
     }
     [[nodiscard]] virtual bool commitPreparedProcessingPlan(
         PreparedProcessingPlanChangePtr prepared,
@@ -351,6 +379,11 @@ public:
     [[nodiscard]] virtual bool discardRecording(
         bool /* removePublished */) noexcept { return true; }
     virtual void confirmRecordingCommit() noexcept {}
+
+    [[nodiscard]] virtual ExportSnapshot captureExport(std::string& error) const {
+        error = "Background export is not supported";
+        return {};
+    }
 };
 
 } // namespace vitadaw::audio

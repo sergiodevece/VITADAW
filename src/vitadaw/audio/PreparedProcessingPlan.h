@@ -43,6 +43,7 @@ struct ProcessingPlanTrackSpecification {
     processors::InsertChain inserts;
     media::AudioChannelLayout layout{media::AudioChannelLayout::mono};
     std::vector<clips::AudioClip> clips;
+    std::optional<mixer::TrackAutomation> automation{};
 };
 
 struct ProcessingPlanSourceSpecification {
@@ -103,6 +104,7 @@ struct PreparedLatencyRange {
 
 struct PreparedTrackRoute {
     PreparedTrackView source;
+    mixer::PreparedTrackAutomation automation{};
     tracks::TrackId id;
     media::AudioChannelLayout layout{media::AudioChannelLayout::mono};
     PreparedClipRange clips;

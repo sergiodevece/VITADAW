@@ -1,4 +1,5 @@
 #pragma once
+#include "vitadaw/audio/RecordingContinuity.h"
 
 #include "vitadaw/audio/CommandLifecycleGate.h"
 #include "vitadaw/audio/InputMonitoring.h"
@@ -161,7 +162,8 @@ public:
     void processBlock(AudioBlockView output,
                       timeline::SampleRate deviceSampleRate) noexcept;
     void processBlock(ConstAudioBlockView input, AudioBlockView output,
-                      timeline::SampleRate deviceSampleRate) noexcept;
+                      timeline::SampleRate deviceSampleRate,
+                      std::optional<std::uint64_t> hostTimeNs = {}) noexcept;
 
 private:
     friend class ::vitadaw::platform::juce_adapter::MonitoringIntegrationAccess;
@@ -335,6 +337,7 @@ private:
     bool inputMeterAvailable_{};
     RealtimeMeterExchange meterExchange_;
     RealtimeCapture capture_;
+    RecordingContinuity recordingContinuity_; // sole writer: audio callback
     processors::TemporalDiscontinuity processorDiscontinuity_{
         processors::TemporalDiscontinuity::hardDiscontinuity};
     bool loopEnabled_{};

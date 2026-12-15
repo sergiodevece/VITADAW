@@ -121,7 +121,10 @@ struct PreparedClipCandidateRange {
     if (clip.sourceIndex >= plan.sources.size()) return {};
     auto local = position.exactPosition();
     local.frame -= clip.exactStart;
-    return readExactSample(plan.sources[clip.sourceIndex], clip.exactSource, local);
+    const auto sample = readExactSample(plan.sources[clip.sourceIndex], clip.exactSource, local);
+    if (clip.envelope.length == 0) return sample;
+    const auto gain = clip.envelope.at(static_cast<double>(local.frame) + position.phase);
+    return {sample.left * gain, sample.right * gain};
 }
 
 // Integer conservative candidate bounds. Individual membership is exact;

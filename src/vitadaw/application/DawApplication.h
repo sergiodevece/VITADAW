@@ -77,6 +77,9 @@ public:
     }
     [[nodiscard]] InputMonitoringReadModel inputMonitoringReadModel() const noexcept;
     [[nodiscard]] audio::DeviceLatencyReadModel deviceLatencyReadModel() const;
+    [[nodiscard]] audio::AudioDeviceConfigurationReadModel audioDeviceConfiguration();
+    [[nodiscard]] audio::AudioDeviceCapabilities audioDeviceCapabilities(
+        const std::string& input, const std::string& output);
     [[nodiscard]] RecordingPlacementReadModel recordingPlacementReadModel() const;
     [[nodiscard]] audio::LoopbackLatencyReadModel loopbackLatencyReadModel() const;
     // Non-UI 0.8 foundation entry point. The audio backend snapshots the
@@ -87,15 +90,23 @@ public:
         audio::OfflineRenderCallbacks callbacks = {}) {
         return audioEngine_.renderOffline(request, callbacks);
     }
-    // Non-UI 0.8.1A export entry point. This is an independent synchronous
-    // control-side operation and never changes project/history/transport state.
+    [[nodiscard]] audio::ExportSnapshot captureExport(std::string& error) const {
+        return audioEngine_.captureExport(error);
+    }
+    // The synchronous entry point leaves project, history and transport unchanged.
     [[nodiscard]] audio::WavExportResult exportWav(
         const audio::WavExportRequest& request,
         audio::OfflineRenderCallbacks callbacks = {}) {
         return audioEngine_.exportWav(request, callbacks);
     }
+    [[nodiscard]] std::size_t activeMediaBytes() const noexcept {
+        return audioEngine_.preparedAudioBytes();
+    }
     [[nodiscard]] std::optional<tracks::TrackId> armedTrack() const noexcept {
         return session_.armedTrack;
+    }
+    [[nodiscard]] std::optional<tracks::TrackId> secondArmedTrack() const noexcept {
+        return session_.secondArmedTrack;
     }
     [[nodiscard]] audio::RecordingPhase recordingPhase() const noexcept {
         return recordingPhase_;
@@ -112,8 +123,9 @@ private:
         history::UndoManager::PendingAppend* pending = nullptr, int historyDirection = 0,
         std::unique_ptr<const musical::PreparedMusicalTimeMap> prepared = {});
     commands::CommandResult persistenceCommand(const commands::Command& command);
-    persistence::PersistenceResult saveProject(std::filesystem::path path);
-    persistence::PersistenceResult loadProject(std::filesystem::path path, bool discard);
+    persistence::PersistenceResult saveProject(std::filesystem::path path,
+        commands::SaveProjectAs::Mode mode = commands::SaveProjectAs::Mode::replace);
+    persistence::PersistenceResult loadProject(const commands::LoadProject&);
     commands::CommandResult execute(const commands::Command& command);
     commands::CommandResult traverseHistory(bool forward);
     [[nodiscard]] audio::ProcessingPlanSpecification makePlanSpecification(
@@ -147,6 +159,12 @@ private:
     std::unique_ptr<const musical::PreparedMusicalTimeMap> musicalTime_;
     std::optional<audio::PreparedLoopView> preparedLoopView_;
     std::uint64_t musicalRevision_{};
+    struct PunchRange {
+        timeline::ProjectFramePosition in, out;
+    };
+    // Frozen at Record and replaced on every successful start. Only consulted
+    // while activeRecording_ owns the current take, never by the RT thread.
+    std::optional<PunchRange> activePunch_;
     audio::RecordingRequest activeRecording_;
     audio::RecordingPhase recordingPhase_{audio::RecordingPhase::idle};
     std::string recordingError_;

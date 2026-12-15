@@ -1,6 +1,14 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(VitaDAW VERSION 0.8.2 LANGUAGES C CXX)
+project(VitaDAW VERSION 0.8.4 LANGUAGES C CXX)
+
+# Keep the bundle, running application and JSON writer in lockstep. The
+# document schema version remains an independent compatibility contract.
+set_source_files_properties(
+    src/vitadaw/persistence/ProjectPersistence.cpp
+    src/vitadaw/platform/juce/JuceApplication.cpp
+    tests/ProjectPersistenceTests.cpp
+    PROPERTIES COMPILE_DEFINITIONS "VITADAW_VERSION=\"${PROJECT_VERSION}\"")
 
 include(FetchContent)
 set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
@@ -40,6 +48,8 @@ add_library(vitadaw_core
     src/vitadaw/platform/files/ProjectFileIO.cpp
     src/vitadaw/platform/files/RecoveryInventory.cpp
     src/vitadaw/platform/files/RecordingMediaIO.cpp
+    src/vitadaw/processors/AudioPro.cpp
+    src/vitadaw/processors/vitalab/TransientShaper.cpp
     src/vitadaw/processors/GainProcessor.cpp
     src/vitadaw/routing/RoutingState.cpp
     src/vitadaw/timeline/Time.cpp
@@ -79,6 +89,8 @@ if(VITADAW_BUILD_APP)
 
     juce_add_gui_app(vitadaw_app
         PRODUCT_NAME "VitaDAW"
+        COMPANY_NAME "VITALAB"
+        BUNDLE_ID "org.serxdev.vitadaw.monolith"
         VERSION "${PROJECT_VERSION}"
         MICROPHONE_PERMISSION_ENABLED TRUE
         MICROPHONE_PERMISSION_TEXT "VitaDAW needs microphone access to record audio."
@@ -90,10 +102,13 @@ if(VITADAW_BUILD_APP)
         src/vitadaw/platform/juce/JuceAudioDeviceAdapter.h
         src/vitadaw/platform/juce/MainWindow.cpp
         src/vitadaw/platform/juce/MainWindow.h
+        src/vitadaw/platform/juce/AudioSettingsComponent.cpp
+        src/vitadaw/platform/juce/AudioSettingsComponent.h
         src/vitadaw/platform/juce/TimelineComponent.cpp
         src/vitadaw/platform/juce/TimelineComponent.h
     )
 
+    include(cmake/PluginHost.cmake)
     target_compile_features(vitadaw_app PRIVATE cxx_std_20)
     target_link_libraries(vitadaw_app PRIVATE
         vitadaw_core
@@ -245,6 +260,14 @@ if(VITADAW_BUILD_TESTS)
                 e_suspected_xruns_do_not_abort
                 e_missing_host_time_is_not_a_failure
                 f_interface_loss_fails_take_and_leaves_no_device
+                r2_only_original_route
+                r2_format_and_retry
+                punch_region_and_readback
+                punch_admission_and_short_take
+                punch_dual_cross_rate
+                dual_mono_recording
+                dual_mono_collision
+                dual_mono_admission
                 g1_stop_then_device_loss_publishes
                 g2_device_loss_before_stop_is_consumed
                 g3_overflow_then_device_loss
@@ -299,6 +322,11 @@ if(VITADAW_BUILD_TESTS)
             JUCE_USE_FLAC=0 JUCE_USE_MP3AUDIOFORMAT=0 JUCE_USE_OGGVORBIS=0 JUCE_USE_CURL=0)
         add_test(NAME vitadaw_input_monitoring_device_lifecycle_tests
             COMMAND vitadaw_input_monitoring_device_lifecycle_tests)
+        foreach(case enumeration admission negotiation rollback_open rollback_prepare
+                     recording_wav_monitoring loopback_invalidation)
+            add_test(NAME vitadaw_audio_device_selection_${case}
+                COMMAND vitadaw_input_monitoring_device_lifecycle_tests ${case})
+        endforeach()
         add_executable(vitadaw_audio_export_tests
             tests/AudioExportTests.cpp
             src/vitadaw/platform/juce/JuceAudioDeviceAdapter.cpp)
@@ -395,6 +423,9 @@ if(VITADAW_BUILD_TESTS)
     add_executable(vitadaw_recording_capture_tests tests/RecordingCaptureTests.cpp)
     target_link_libraries(vitadaw_recording_capture_tests PRIVATE vitadaw_core)
     add_test(NAME vitadaw_recording_capture_tests COMMAND vitadaw_recording_capture_tests)
+    add_executable(vitadaw_recording_continuity_tests tests/RecordingContinuityTests.cpp)
+    target_link_libraries(vitadaw_recording_continuity_tests PRIVATE vitadaw_core)
+    add_test(NAME vitadaw_recording_continuity_tests COMMAND vitadaw_recording_continuity_tests)
     add_executable(vitadaw_recording_state_protocol_tests tests/RecordingStateProtocolTests.cpp)
     target_link_libraries(vitadaw_recording_state_protocol_tests PRIVATE vitadaw_core)
     add_test(NAME vitadaw_recording_state_protocol_tests
@@ -432,6 +463,18 @@ if(VITADAW_BUILD_TESTS)
     target_link_libraries(vitadaw_realtime_resource_lifetime_tests PRIVATE vitadaw_core)
     add_test(NAME vitadaw_realtime_resource_lifetime_tests
         COMMAND vitadaw_realtime_resource_lifetime_tests)
+
+    if(VITADAW_BUILD_APP)
+        # Explicit UI check. Do not make headless CTest depend on the window server.
+        add_executable(vitadaw_audio_pro_ui_smoke EXCLUDE_FROM_ALL tests/ProcessorCommandTests.cpp)
+        target_compile_definitions(vitadaw_audio_pro_ui_smoke PRIVATE
+            VITADAW_AUDIO_PRO_UI_SMOKE=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+        target_link_libraries(vitadaw_audio_pro_ui_smoke PRIVATE vitadaw_core juce::juce_gui_basics)
+    endif()
+
+    add_executable(vitadaw_audio_pro_tests tests/AudioProTests.cpp)
+    target_link_libraries(vitadaw_audio_pro_tests PRIVATE vitadaw_core)
+    add_test(NAME vitadaw_audio_pro_tests COMMAND vitadaw_audio_pro_tests)
 
     add_executable(vitadaw_processor_insert_core_tests
         tests/ProcessorInsertCoreTests.cpp)
@@ -492,4 +535,17 @@ if(VITADAW_BUILD_TESTS)
     target_link_libraries(vitadaw_application_lifecycle_tests PRIVATE vitadaw_core)
     add_test(NAME vitadaw_application_lifecycle_tests
         COMMAND vitadaw_application_lifecycle_tests)
+endif()
+
+include(cmake/Midi.cmake)
+
+# Legacy test fixtures use fixed basenames. Isolate per target and build,
+# including concurrent CTest runs from separate worktrees.
+if(VITADAW_BUILD_TESTS AND UNIX)
+    get_property(vitadaw_tests DIRECTORY PROPERTY TESTS)
+    foreach(case IN LISTS vitadaw_tests)
+        set(fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/fixtures/${case}")
+        file(MAKE_DIRECTORY "${fixture_dir}")
+        set_property(TEST "${case}" APPEND PROPERTY ENVIRONMENT "TMPDIR=${fixture_dir}")
+    endforeach()
 endif()

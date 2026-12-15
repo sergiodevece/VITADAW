@@ -70,6 +70,8 @@ enum class RecordingFailure : std::uint8_t {
     // The device stopped delivering callbacks during a take without any
     // lifecycle notification (0.8.3-C2-2 watchdog, finding M-1).
     deviceStalled,
+    // Host timestamps contradict continuous capture at the declared rate.
+    timingDiscontinuity,
 };
 
 // These values describe retained media only.  They are deliberately not an

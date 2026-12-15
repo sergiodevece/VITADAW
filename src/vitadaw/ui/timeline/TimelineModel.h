@@ -19,6 +19,7 @@ struct ClipSnapshot {
     ::vitadaw::timeline::SourceFramePosition sourceOffset;
     double sourceFramesPerProjectFrame{1.0};
     std::string label;
+    clips::Envelope envelope{};
     bool operator==(const ClipSnapshot&) const = default;
 };
 

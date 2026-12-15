@@ -1,5 +1,7 @@
 #include "vitadaw/application/DawApplication.h"
 #include "vitadaw/platform/juce/JuceAudioDeviceAdapter.h"
+#include "vitadaw/platform/files/PcmExportEncoding.h"
+#include <limits>
 
 #include <juce_audio_formats/juce_audio_formats.h>
 
@@ -8,6 +10,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
+#include "vitadaw/platform/juce/OfflineFileAnalysis.h"
+#include <chrono>
+#include "vitadaw/application/ExportBatch.h"
 #include <iostream>
 #include <string_view>
 #include <vector>
@@ -216,7 +222,7 @@ void compareExport(application::DawApplication& app,
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const auto directory = juce::File::getSpecialLocation(juce::File::tempDirectory)
         .getNonexistentChildFile("vitadaw-audio-export", "", false);
     check(directory.createDirectory().wasOk(), "temporary export directory must exist");
@@ -415,7 +421,256 @@ int main() {
               !std::filesystem::exists(path("too-large.wav")),
           "classic WAV data overflow must be rejected before file creation");
 
-    check(directory.deleteRecursively(), "temporary export directory must clean up");
+    // Integer WAV and AIFF are verified through JUCE readers independent of
+    // the packed writer. Five mono frames also exercise the odd 24-bit pad.
+    using enum audio::ExportEncoding;
+    const auto source = path("reference.wav");
+    writeSource(juce::File{juce::String(source.string())},
+                {{0.125F, -0.5F, 0.375F, -0.625F, 0.0F, 0.0625F, 0.25F},
+                 {0.25F, 0.0F, -0.25F, 0.125F, -0.75F, 0.75F, 0.5F}}, 48000.0);
+    Adapter pcmAdapter;
+    application::DawApplication pcmApp{pcmAdapter, timeline::SampleRate{48000.0}};
+    importTrack(pcmApp, source, media::AudioChannelLayout::stereo);
+    for (auto encoding : {wavPcm16, wavPcm24, aiffPcm16, aiffPcm24}) {
+        const auto aiff = encoding == aiffPcm16 || encoding == aiffPcm24;
+        const auto bits = encoding == wavPcm16 || encoding == aiffPcm16 ? 16U : 24U;
+        for (auto channels : {1U, 2U}) {
+            const auto render = request(1, 6, 48000.0, channels, 2);
+            const auto expected = pcmApp.renderOffline(render);
+            check(expected.success(), "PCM reference render succeeds");
+            const auto name = std::to_string(bits) + "-" + std::to_string(channels) +
+                              (aiff ? ".aiff" : ".wav");
+            const auto file = path(name.c_str());
+            const auto result = pcmApp.exportWav({file, render, encoding});
+            check(result.success() && result.clippedSamples == 0 &&
+                  std::filesystem::equivalent(file, result.retainedTemporaryFile),
+                  "PCM publication retains the same inode and reports no overs");
+            const auto payload = 5 * channels * (bits / 8);
+            check(std::filesystem::file_size(file) == (aiff ? 54 : 44) + payload + (payload % 2),
+                  "PCM container includes exactly one pad byte for odd payloads");
+            const juce::File output{juce::String(file.string())};
+            juce::WavAudioFormat wavFormat;
+            juce::AiffAudioFormat aiffFormat;
+            juce::AudioFormat* decoder = &wavFormat;
+            if (aiff) decoder = &aiffFormat;
+            std::unique_ptr<juce::AudioFormatReader> reader{
+                decoder->createReaderFor(output.createInputStream().release(), true)};
+            check(reader && reader->numChannels == channels && reader->bitsPerSample == bits &&
+                      reader->lengthInSamples == 5 && reader->sampleRate == 48000 &&
+                      !reader->usesFloatingPointData, "PCM format, channels, depth, range and rate");
+            juce::AudioBuffer<float> data(static_cast<int>(channels), 5);
+            check(reader->read(data.getArrayOfWritePointers(), static_cast<int>(channels), 0, 5),
+                  "PCM must decode");
+            const auto tolerance = std::ldexp(1.0, 1 - static_cast<int>(bits));
+            for (std::uint32_t c = 0; c < channels; ++c)
+                for (int i = 0; i < 5; ++i)
+                    check(std::abs(data.getSample(static_cast<int>(c), i) -
+                                   expected.channels[c][i]) < tolerance, "PCM sample round trip");
+            check(pcmApp.exportWav({file, render, encoding}).status ==
+                      audio::WavExportStatus::destinationExists, "PCM cannot overwrite");
+        }
+    }
+
+    const auto badEncoding = pcmApp.exportWav({path("mismatch.wav"), request(0, 7), aiffPcm16});
+    const auto badDither = pcmApp.exportWav({path("float-dither.wav"), request(0, 7), wavFloat32, true});
+    check(badEncoding.status == audio::WavExportStatus::invalidRequest &&
+          badDither.status == audio::WavExportStatus::invalidRequest &&
+          !std::filesystem::exists(path("mismatch.wav")) &&
+          !std::filesystem::exists(path("float-dither.wav")), "invalid settings fail before publication");
+
+    for (auto encoding : {wavFloat32, wavPcm16, wavPcm24, aiffPcm16, aiffPcm24}) {
+        const auto format = platform::files::PcmExportFormat::from(encoding);
+        check(format && !format->fits(4294967296ULL, 2, 96000), "reject oversized payload");
+        platform::files::PcmExportEncoder encoder{*format, false, 0};
+        std::array<std::byte, 4> bytes{};
+        check(!encoder.encode(std::numeric_limits<float>::quiet_NaN(), bytes.data()) &&
+              !encoder.encode(std::numeric_limits<float>::infinity(), bytes.data()) &&
+              !encoder.encode(-std::numeric_limits<float>::infinity(), bytes.data()),
+              "non-finite samples must not be encoded");
+    }
+
+    const auto saturated = app.exportWav({path("saturated.wav"), request(0, 8), wavPcm16});
+    check(saturated.success() && saturated.clippedSamples > 0 &&
+          readWav(saturated.publishedFile, 2, 8)[0][7] > 0.99F, "PCM overs must saturate and be counted");
+    // TPDF should be near zero on average, with quantized silence in {-1,0,1}
+    // and reproducible across block partitions.
+    for (auto block : {257, 512}) {
+        const auto name = "noise-" + std::to_string(block) + ".wav";
+        const auto result = emptyApp.exportWav(
+            {path(name.c_str()), request(0, 32768, 8.0, 1, block), wavPcm16, true});
+        check(result.success(), "dithered integer export succeeds");
+    }
+    const auto noise = readWav(path("noise-257.wav"), 1, 32768);
+    check(noise == readWav(path("noise-512.wav"), 1, 32768), "dither independent of block capacity");
+    int positive{}, negative{};
+    for (const auto sample : noise[0]) {
+        check(std::abs(sample) <= 1.0F / 32768, "dither on silence is bounded");
+        positive += sample > 0;
+        negative += sample < 0;
+    }
+    check(positive > 3500 && positive < 4700 && negative > 3500 && negative < 4700,
+          "TPDF creates both signs with the expected density");
+
+    // A snapshot must retain the PCM after adapter destruction. A pre-fader
+    // send from the *other* track must not contaminate the isolated stem.
+    audio::ExportSnapshot frozen;
+    tracks::TrackId isolated;
+    {
+        Adapter localAdapter;
+        application::DawApplication localApp{localAdapter, timeline::SampleRate{8.0}};
+        isolated = importTrack(localApp, path("mono-source.wav"), media::AudioChannelLayout::mono);
+        const auto unrelated = importTrack(localApp, path("other-source.wav"), media::AudioChannelLayout::mono);
+        checkAccepted(localApp.handle(commands::AddBus{"Aux"}), "stem bus");
+        checkAccepted(localApp.handle(commands::AddTrackSend{
+            unrelated, localApp.project().routing().buses().front().id,
+            routing::SendTapPoint::preFaderPrePan, {0.0F}}), "stem pre-fader send");
+        std::string error;
+        frozen = localApp.captureExport(error);
+        check(static_cast<bool>(frozen), "snapshot capture must succeed");
+        checkAccepted(localApp.handle(commands::SetTrackMute{isolated, true}), "mutate after capture");
+    }
+    auto stemJob = std::async(std::launch::async, [&] {
+        return frozen({path("stem.wav"), request(0, 8), wavFloat32, false, isolated}, {});
+    });
+    check(stemJob.get().success() &&
+              readWav(path("stem.wav"), 2, 8) == readWav(path("mono-full.wav"), 2, 8),
+          "isolated render is identical to the single track after adapter destruction");
+    check(frozen({path("bad-stem.wav"), request(0, 8), wavFloat32, false, tracks::TrackId{9999}}, {}).status ==
+          audio::WavExportStatus::invalidRequest && !std::filesystem::exists(path("bad-stem.wav")),
+          "missing stem must never silently export a full mix");
+
+    // The same background batch used by the dialog does not begin a partial
+    // batch if even the last destination collides. Late failures are retained.
+    auto waitForBatch = [](const application::ExportBatch& job) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (!job.report() && std::chrono::steady_clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        check(job.report() != nullptr, "background export must finish");
+        return *job.report();
+    };
+    {
+        application::ExportBatch jobs{frozen, {
+            {path("fresh.wav"), request(0, 8), wavFloat32, false, isolated},
+            {path("existing.wav"), request(0, 8), wavFloat32, false, isolated}}};
+        const auto report = waitForBatch(jobs);
+        check(report.published == 0 && !report.error.empty() &&
+              !std::filesystem::exists(path("fresh.wav")) &&
+              existing.loadFileAsString() == "preserve me", "batch rejects collisions before rendering");
+    }
+    {
+        application::ExportBatch jobs{frozen, {
+            {path("batch-001.wav"), request(0, 8), wavFloat32, false, isolated},
+            {path("batch-002.wav"), request(0, 8), wavFloat32, false, tracks::TrackId{2}}}};
+        const auto report = waitForBatch(jobs);
+        check(report.published == 2 && report.error.empty() && !report.unexpectedFailure &&
+              jobs.progress() == 1.0, "batch publishes both isolated files and reports completion");
+        const auto first = readWav(path("batch-001.wav"), 2, 8);
+        const auto second = readWav(path("batch-002.wav"), 2, 8);
+        check(first == readWav(path("mono-full.wav"), 2, 8), "aligned stem for track one");
+        for (auto sample : second[0])
+            checkNear(sample, 0.70710678F, "second stem includes both direct and pre-fader send");
+    }
+    {
+        application::ExportBatch jobs{frozen, {
+            {path("partial-001.wav"), request(0, 8)},
+            {path("partial-002.wav"), request(0, 8), wavFloat32, false, tracks::TrackId{9999}}}};
+        const auto report = waitForBatch(jobs);
+        check(report.published == 1 && !report.error.empty() && jobs.progress() == 0.5 &&
+              std::filesystem::exists(path("partial-001.wav")) &&
+              !std::filesystem::exists(path("partial-002.wav")), "batch reports incomplete publication");
+    }
+    {
+        std::promise<void> release;
+        auto barrier = release.get_future().share();
+        application::ExportBatch jobs{[barrier, &frozen](const auto& file, auto callbacks) {
+            barrier.wait();
+            return frozen(file, callbacks);
+        }, {{path("cancel-job.wav"), request(0, 8)}}};
+        jobs.cancel();
+        release.set_value();
+        const auto report = waitForBatch(jobs);
+        check(report.published == 0 && !report.error.empty() &&
+            !std::filesystem::exists(path("cancel-job.wav")), "background cancellation does not publish");
+    }
+
+    // Operator-selected offline metering. JUCE decodes the files while the
+    // reference quantities are known analytically from the generated samples.
+    using FileAnalysis = platform::juce_adapter::OfflineFileAnalysis;
+    auto analyze = [](const std::filesystem::path& input) {
+        FileAnalysis job(juce::File{juce::String{input.string()}});
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (!job.report() && std::chrono::steady_clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        check(job.report() != nullptr, "analysis must finish");
+        if (!job.report()->error) check(job.progress() == 1, "analysis terminal progress");
+        return *job.report();
+    };
+    constexpr int n = audio::SignalAnalysis::fftSize;
+    constexpr int count = 8 * n;
+    constexpr int bin = 64;
+    std::vector<float> signal(count), inverse(count), quadrature(count);
+    for (int i = 0; i < count; ++i) {
+        const auto phase = 2.0 * std::numbers::pi * i * bin / n;
+        signal[i] = static_cast<float>(0.50 * std::sin(phase));
+        inverse[i] = -0.5F * signal[i];
+        quadrature[i] = static_cast<float>(0.25 * std::cos(phase));
+    }
+    const auto stereoTest = path("meter-reference.wav");
+    writeSource(juce::File{juce::String{stereoTest.string()}}, {signal, inverse}, 48000);
+    const auto polarity = analyze(stereoTest);
+    const auto& stats = polarity.signal;
+    check(!polarity.error && stats.frames == count && stats.rate == 48000 && stats.channels == 2 &&
+          stats.correlation && std::abs(*stats.correlation + 1.0) < 1e-8 &&
+          std::abs(stats.peak[0] - 0.5) < 1e-6 && std::abs(stats.peak[1] - 0.25) < 1e-6 &&
+          std::abs(stats.rms[0] - 0.5 / std::sqrt(2.0)) < 1e-6 &&
+          std::abs(stats.rms[1] - 0.25 / std::sqrt(2.0)) < 1e-6,
+          "polarity, sample peak and RMS agree with analytical reference");
+    check(stats.dominantHz && *stats.dominantHz == 1500 && stats.relativePower[bin] == 1.0 &&
+          stats.relativePower[2 * bin] < 0.001, "FFT preserves anti-phase content in correct bin");
+    for (const auto* pair : {&signal, &quadrature}) {
+        const auto file = path(pair == &signal ? "meter-positive.wav" : "meter-orthogonal.wav");
+        writeSource(juce::File{juce::String{file.string()}}, {signal, *pair}, 48000);
+        const auto phase = analyze(file);
+        check(!phase.error && phase.signal.correlation &&
+              std::abs(*phase.signal.correlation - (pair == &signal ? 1.0 : 0.0)) < 1e-6,
+              "in-phase and quadrature pairs produce the expected correlation");
+    }
+    for (const auto file : {"24-1.aiff", "16-2.wav", "24-2.aiff", "16-1.wav"}) {
+        const auto decoded = analyze(path(file));
+        check(!decoded.error && decoded.signal.frames == 5 && decoded.signal.peak[0] > 0.0,
+              "short integer WAV and AIFF are measured exactly including the tail");
+        if (decoded.signal.channels == 1)
+            check(!decoded.signal.correlation, "mono correlation is undefined");
+    }
+    const auto quiet = path("meter-silent.wav");
+    writeSource(juce::File{juce::String{quiet.string()}},
+                {std::vector<float>(1234), std::vector<float>(1234)}, 48000);
+    const auto silence = analyze(quiet);
+    check(!silence.error && !silence.signal.dominantHz && !silence.signal.correlation &&
+          silence.signal.peak[0] == 0 && silence.signal.rms[1] == 0 && silence.signal.frames == 1234,
+          "silence has no spectral peak or stereo correlation");
+    const auto shortFile = path("short-physical.wav");
+    std::filesystem::copy_file(stereoTest, shortFile);
+    std::filesystem::resize_file(shortFile, 2048);
+    check(analyze(shortFile).error && analyze(path("existing.wav")).error,
+          "truncated and unrelated data are rejected");
+    audio::SignalAnalyzer edge{1, 48000};
+    const float impulse = 0.25F;
+    const float* sole = &impulse;
+    check(edge.consume(&sole, 1) && edge.finish().dominantHz &&
+          std::all_of(edge.finish().relativePower.begin(), edge.finish().relativePower.end(),
+                      [](double p) { return std::abs(p - 1.0) < 1e-10; }),
+          "single impulse on the first frame has a flat spectrum");
+    audio::SignalAnalyzer invalidMeter{1, 48000};
+    const float bad = std::numeric_limits<float>::quiet_NaN();
+    sole = &bad;
+    check(!invalidMeter.consume(&sole, 1), "meter rejects non-finite samples");
+
+    if (argc == 2 && std::string_view{argv[1]} == "--retain-fixtures") {
+        std::cout << "Export fixtures: " << directory.getFullPathName() << '\n';
+    } else {
+        check(directory.deleteRecursively(), "temporary export directory must clean up");
+    }
     std::cout << "All audio export tests passed\n";
     return EXIT_SUCCESS;
 }

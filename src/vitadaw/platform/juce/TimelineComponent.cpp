@@ -26,6 +26,57 @@ TimelineComponent::TimelineComponent(commands::ICommandDispatcher& dispatcher,
                                        viewportBounds().getWidth() * 0.5); };
     zoomIn_.onClick = [this] { setZoom(transform_.pixelsPerSecond() * 1.5,
                                       viewportBounds().getWidth() * 0.5); };
+    const auto height = [this](int dy) {
+        const auto old = laneHeight;
+        laneHeight = std::clamp(laneHeight + dy, 40, 200);
+        verticalOffset_ *= static_cast<double>(laneHeight) / old;
+        updateScrollBars();
+        repaint();
+    };
+    shorter_.onClick = [height] { height(-16); };
+    taller_.onClick = [height] { height(16); };
+    shorter_.setTitle("Decrease track height");
+    taller_.setTitle("Increase track height");
+    addAndMakeVisible(shorter_);
+    addAndMakeVisible(taller_);
+    addAndMakeVisible(markers_);
+    addAndMakeVisible(markerName_);
+    addAndMakeVisible(addMarker_);
+    markerName_.setInputRestrictions(32);
+    markerName_.setTitle("Marker name");
+    markerName_.setTextToShowWhenEmpty("Marker name", juce::Colour{0xffb7c8d6});
+    markerName_.onReturnKey = [this] { addMarker(); };
+    addMarker_.setTitle("Add marker at playhead");
+    addMarker_.onClick = [this] { addMarker(); };
+    markers_.onClick = [this] { showMarkers(); };
+    addAndMakeVisible(gain_);
+    gain_.onClick = [this] {
+        using Edit = commands::EditRegionGain;
+        using Mode = Edit::Mode;
+        const auto ids = interaction_.selections();
+        juce::PopupMenu menu;
+        const auto revision = application_.timelineRevision();
+        auto add = [&](const juce::String& name, Mode mode, double ms=0, float start=1, float end=1) {
+            Edit edit{{ids.begin(),ids.end()}, mode, ms * snapshot_.projectSampleRate.hertz() / 1000, start, end};
+            juce::Component::SafePointer<TimelineComponent> safe{this};
+            menu.addItem(name,[safe,edit,revision] {
+                if (safe && safe->application_.timelineRevision()==revision) safe->dispatch(edit);
+            });
+        };
+        if (ids.size()==2) add("Crossfade overlap", Mode::crossfade);
+        else if (ids.size()==1) {
+            for (int ms : {5, 20, 100, 500, 2000}) {
+                add("Fade in  /  " + juce::String(ms) + " ms", Mode::fadeIn, ms);
+                add("Fade out  /  " + juce::String(ms) + " ms", Mode::fadeOut, ms);
+            }
+            menu.addSeparator();
+            add("Gain  /  -6 dB", Mode::ramp,0,0.501187F,0.501187F);
+            add("Ramp  /  -12 dB to unity", Mode::ramp,0,0.251189F,1);
+            add("Ramp  /  unity to -12 dB", Mode::ramp,0,1,0.251189F);
+            add("Reset region gain and fades", Mode::reset);
+        } else menu.addItem(1,"Select one region or two overlapping regions",false);
+        menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(gain_));
+    };
     split_.onClick = [this] { dispatch(interaction_.splitCommand(snapshot_, transport_.position)); };
     duplicate_.onClick = [this] { dispatch(interaction_.duplicateCommand(snapshot_)); };
     delete_.onClick = [this] { dispatch(interaction_.deleteCommand()); };
@@ -60,6 +111,54 @@ TimelineComponent::TimelineComponent(commands::ICommandDispatcher& dispatcher,
     updateScrollBars();
 }
 
+void TimelineComponent::addMarker() {
+    const auto frame = application_.transport().position;
+    auto name = markerName_.getText().trim().toStdString();
+    if (name.empty()) name = "Mark " + std::to_string(frame.value);
+    const auto oldRevision = application_.timelineRevision();
+    dispatch(commands::EditMarker{{frame, std::move(name)}});
+    if (application_.timelineRevision() != oldRevision) {
+        markerName_.clear();
+        grabKeyboardFocus();
+    }
+}
+
+void TimelineComponent::showMarkers() {
+    juce::PopupMenu menu, remove;
+    const auto revision = application_.timelineRevision();
+    juce::Component::SafePointer<TimelineComponent> safe{this};
+    const auto available = [safe, revision] {
+        return safe && safe->application_.timelineRevision() == revision &&
+               safe->application_.transport().playback == transport::PlaybackState::stopped;
+    };
+    menu.addItem("Add at playhead", [safe, available] { if (available()) safe->addMarker(); });
+    const auto& markers = application_.project().markers();
+    if (!markers.empty()) {
+        menu.addSectionHeader("Jump to marker");
+        for (const auto& m : markers) {
+            const auto label = juce::String(m.name) + "   /   " +
+                juce::String(static_cast<juce::int64>(m.frame.value)) + " fr";
+            menu.addItem(label, [safe, available, frame = m.frame] {
+                if (!available()) return;
+                safe->dispatch(commands::SeekToProjectFrame{frame});
+                if (!available() || safe->application_.transport().position != frame) return;
+                const auto seconds = timeline::projectPositionToSeconds(
+                    frame, safe->snapshot_.projectSampleRate).value;
+                safe->transform_.setVisibleStartSeconds(seconds -
+                    safe->viewportBounds().getWidth() * 0.25 / safe->transform_.pixelsPerSecond());
+                safe->setTransportState(safe->application_.transport());
+                safe->updateScrollBars();
+            });
+            remove.addItem(label, [safe, available, m] {
+                if (available()) safe->dispatch(commands::EditMarker{m, true});
+            });
+        }
+        menu.addSeparator();
+        menu.addSubMenu("Delete marker", remove);
+    }
+    menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(markers_));
+}
+
 void TimelineComponent::refreshModel(bool resetViewport) {
     if (!resetViewport && snapshot_.revision == application_.timelineRevision() &&
         snapshot_.musicalRevision == application_.musicalRevision() &&
@@ -79,6 +178,10 @@ void TimelineComponent::refreshModel(bool resetViewport) {
 void TimelineComponent::setTransportState(const transport::TransportState& state) {
     transport_ = state;
     const auto editable = state.playback != transport::PlaybackState::playing;
+    const bool stopped = state.playback == transport::PlaybackState::stopped;
+    markers_.setEnabled(stopped);
+    addMarker_.setEnabled(stopped);
+    markerName_.setEnabled(stopped);
     split_.setEnabled(editable);
     duplicate_.setEnabled(editable);
     delete_.setEnabled(editable);
@@ -166,9 +269,6 @@ void TimelineComponent::paint(juce::Graphics& g) {
     g.fillAll(juce::Colour{0xff17191d});
     g.setColour(juce::Colour{0xff252931});
     g.fillRect(0, 0, getWidth(), toolbarHeight);
-    g.setColour(juce::Colours::white.withAlpha(0.85F));
-    g.setFont(juce::FontOptions{15.0F}.withStyle("Bold"));
-    g.drawText("Timeline", 10, 0, 130, toolbarHeight, juce::Justification::centredLeft);
 
     const auto viewport = viewportBounds();
     g.saveState();
@@ -251,6 +351,7 @@ void TimelineComponent::paint(juce::Graphics& g) {
             }
         }
     } else for (auto seconds = std::max(0.0, first); seconds <= visibleEnd + tick; seconds += tick) {
+        if (seconds + tick <= seconds) break; // avoid stalling at extreme sample/rate ratios
         const auto x = static_cast<float>(headerWidth +
             (seconds - transform_.visibleStartSeconds()) * pixels);
         g.setColour(juce::Colours::white.withAlpha(0.22F));
@@ -278,9 +379,17 @@ void TimelineComponent::paint(juce::Graphics& g) {
         g.drawHorizontalLine(y + laneHeight - 1, 0.0F, static_cast<float>(getWidth()));
         g.setColour(juce::Colours::white.withAlpha(0.88F));
         g.setFont(juce::FontOptions{13.0F});
+        const auto& lane=snapshot_.tracks[track];
+        const bool first=application_.armedTrack()==lane.id;
+        const bool second=application_.secondArmedTrack()==lane.id;
         g.drawText(juce::String(static_cast<int>(track + 1)) + "  " +
                        juce::String(snapshot_.tracks[track].name),
-                   8, y, headerWidth - 12, laneHeight, juce::Justification::centredLeft, true);
+                   8, y, headerWidth - 12, laneHeight-16, juce::Justification::centredLeft, true);
+        g.setColour(first || second ? juce::Colour{0xffff8885} : juce::Colour{0xff9cacc1});
+        g.setFont(juce::FontOptions{11.0F});
+        const bool stereo=lane.layout==media::AudioChannelLayout::stereo;
+        g.drawText(first ? (stereo?"REC   /   1 + 2":"REC   /   1") : second?"REC   /   2":stereo?"STEREO":"MONO",
+                   8, y+laneHeight/2, headerWidth-12, 17, juce::Justification::centredLeft);
         for (const auto& clip : snapshot_.tracks[track].clips) {
             const auto bounds = clipBounds(track, clip);
             if (!bounds.intersects(viewport.toFloat())) continue; // linear ordered culling, no component tree
@@ -339,6 +448,26 @@ void TimelineComponent::paint(juce::Graphics& g) {
                 g.drawText("Waveform unavailable", bounds.toNearestInt().reduced(9, 2),
                            juce::Justification::centred, true);
             }
+            if (clip.envelope.length>0 && bounds.getWidth()>1 && (!preview || preview->duration==clip.duration)) {
+                const auto& env=clip.envelope;
+                auto point=[&](double frame) {
+                    const auto t=std::clamp(frame,0.0,clip.duration.value);
+                    return juce::Point<float>{bounds.getX()+bounds.getWidth()*static_cast<float>(t/clip.duration.value),
+                        bounds.getBottom()-std::min(env.at(t),1.0F)*(bounds.getHeight()-4)-2};
+                };
+                juce::Path line;
+                line.startNewSubPath(point(0));
+                const auto edge=[&](double start, double end) {
+                    const int steps=env.startGain==env.endGain ? 1 : 16;
+                    for (int i=1;i<=steps;++i) line.lineTo(point(start+(end-start)*i/steps-env.offset));
+                };
+                edge(0,env.fadeIn);
+                line.lineTo(point(env.length-env.fadeOut-env.offset));
+                edge(env.length-env.fadeOut,env.length);
+                line.lineTo(point(clip.duration.value));
+                g.setColour(juce::Colour{0xffffe283});
+                g.strokePath(line,juce::PathStrokeType(1.7F));
+            }
             g.setColour(juce::Colours::black.withAlpha(0.25F));
             g.fillRect(bounds.withWidth(std::min(7.0F, bounds.getWidth())));
             g.fillRect(bounds.withLeft(std::max(bounds.getX(), bounds.getRight() - 7.0F)));
@@ -380,6 +509,24 @@ void TimelineComponent::paint(juce::Graphics& g) {
         }
     }
 
+    int previousLabelEnd = headerWidth;
+    g.setFont(juce::FontOptions{11.0F});
+    for (const auto& m : application_.project().markers()) {
+        const auto x = headerWidth + transform_.projectFrameToX(m.frame);
+        if (!(x >= headerWidth && x <= viewport.getRight())) continue;
+        const auto anchor = int(std::round(x));
+        g.setColour(juce::Colour{0x66ffbf64});
+        g.drawVerticalLine(anchor, float(toolbarHeight + 16), float(viewport.getBottom()));
+        g.setColour(juce::Colour{0xffffbf64});
+        g.fillRect(anchor, toolbarHeight + 16, 3, 12);
+        if (anchor < previousLabelEnd) continue;
+        const int width = std::min(104, viewport.getRight() - anchor - 5);
+        if (width < 18) continue;
+        g.drawText(juce::String(m.name), anchor + 5, toolbarHeight + 15,
+                   width, 13, juce::Justification::centredLeft, true);
+        previousLabelEnd = anchor + width + 8;
+    }
+
     const auto playheadX = static_cast<float>(headerWidth +
         transform_.projectFrameToX(transport_.position));
     if (playheadX >= headerWidth && playheadX <= viewport.getRight()) {
@@ -389,20 +536,35 @@ void TimelineComponent::paint(juce::Graphics& g) {
                            static_cast<float>(getHeight() - scrollBarThickness));
     }
     g.restoreState();
+    if (snapshot_.tracks.empty()) {
+        g.setColour(juce::Colour{0xffb5c5d6});
+        g.setFont(juce::FontOptions{17.0F});
+        g.drawText("Import a WAV or add a track to begin", viewport.translated(0,-14),
+                   juce::Justification::centred);
+        g.setColour(juce::Colour{0xff8a9eb6});
+        g.setFont(juce::FontOptions{14.0F});
+        g.drawText("Save the project before recording. Select a track header to arm it.",
+                   viewport.translated(0,14), juce::Justification::centred);
+    }
 }
 
 void TimelineComponent::resized() {
     auto toolbar = getLocalBounds().removeFromTop(toolbarHeight).reduced(4, 3);
-    toolbar.removeFromLeft(145);
+    markers_.setBounds(toolbar.removeFromLeft(110).reduced(1, 0));
+    markerName_.setBounds(4, toolbarHeight + 1, headerWidth - 35, rulerHeight - 2);
+    addMarker_.setBounds(headerWidth - 30, toolbarHeight + 1, 28, rulerHeight - 2);
     zoomOut_.setBounds(toolbar.removeFromLeft(30));
     zoomIn_.setBounds(toolbar.removeFromLeft(30));
-    toolbar.removeFromLeft(10);
+    shorter_.setBounds(toolbar.removeFromLeft(36));
+    taller_.setBounds(toolbar.removeFromLeft(36));
+    toolbar.removeFromLeft(6);
     split_.setBounds(toolbar.removeFromLeft(130));
     duplicate_.setBounds(toolbar.removeFromLeft(95));
     delete_.setBounds(toolbar.removeFromLeft(75));
     snap_.setBounds(toolbar.removeFromLeft(105));
     setLoopFromSelection_.setBounds(toolbar.removeFromLeft(190));
-    rulerMode_.setBounds(toolbar.removeFromLeft(135));
+    rulerMode_.setBounds(toolbar.removeFromLeft(119));
+    gain_.setBounds(toolbar.removeFromLeft(111));
     horizontal_.setBounds(headerWidth, getHeight() - scrollBarThickness,
                           std::max(0, getWidth() - headerWidth - scrollBarThickness), scrollBarThickness);
     vertical_.setBounds(getWidth() - scrollBarThickness, toolbarHeight + rulerHeight,
@@ -421,6 +583,12 @@ void TimelineComponent::updateScrollBars() {
     if (snapshot_.loop.prepared && snapshot_.projectSampleRate.isValid())
         duration = std::max(duration, snapshot_.loop.prepared->presentationEnd().value /
                                          snapshot_.projectSampleRate.hertz());
+    const auto& markers = application_.project().markers();
+    if (!markers.empty() && snapshot_.projectSampleRate.isValid()) {
+        const auto seconds = timeline::projectPositionToSeconds(
+            markers.back().frame, snapshot_.projectSampleRate).value;
+        if (std::isfinite(seconds)) duration = std::max(duration, seconds);
+    }
     const auto totalSeconds = std::max(30.0, duration + 10.0);
     horizontal_.setRangeLimits(0.0, totalSeconds);
     horizontal_.setCurrentRange(std::min(transform_.visibleStartSeconds(),
@@ -613,7 +781,7 @@ bool TimelineComponent::keyPressed(const juce::KeyPress& key) {
     if (key.getKeyCode() == juce::KeyPress::deleteKey || key.getKeyCode() == juce::KeyPress::backspaceKey) {
         dispatch(interaction_.deleteCommand()); return true;
     }
-    if (key.getTextCharacter() == 's' || key.getTextCharacter() == 'S') {
+    if (!key.getModifiers().isCommandDown() && (key.getTextCharacter() == 's' || key.getTextCharacter() == 'S')) {
         dispatch(interaction_.splitCommand(snapshot_, transport_.position)); return true;
     }
     return false;

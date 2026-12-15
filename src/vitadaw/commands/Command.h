@@ -1,7 +1,9 @@
 #pragma once
 #include "vitadaw/musical/MusicalTime.h"
+#include "vitadaw/timeline/Marker.h"
 #include "vitadaw/audio/PreparedTemporalContext.h"
 #include "vitadaw/audio/InputMonitoring.h"
+#include "vitadaw/audio/AudioDeviceConfiguration.h"
 #include <type_traits>
 
 #include "vitadaw/tracks/AudioTrack.h"
@@ -10,6 +12,7 @@
 #include "vitadaw/persistence/PersistenceResult.h"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -19,9 +22,20 @@ namespace vitadaw::commands {
 struct AddAudioTrack {
     std::string name{};
     media::AudioChannelLayout layout{media::AudioChannelLayout::mono};
+    // When present the source, including its layout, defines the new track.
+    std::optional<tracks::TrackId> duplicateSource{};
+    [[nodiscard]] static AddAudioTrack duplicate(tracks::TrackId source) {
+        AddAudioTrack request;
+        request.duplicateSource = source;
+        return request;
+    }
 };
-struct SetTrackRecordArmed { tracks::TrackId track; bool armed{}; };
-struct Record {};
+// Secondary assigns hardware input 2 to another mono track. Standard
+// arming remains exclusive unless explicitly followed by a secondary arm.
+struct SetTrackRecordArmed { tracks::TrackId track; bool armed{}; bool secondary{}; };
+// Retain the complete take. On Stop, place only the applied musical
+// locator range as an editable region. Loop playback must be disabled.
+struct Record { bool punchRange{}; };
 struct CancelRecording {};
 struct DeleteAudioTrack { tracks::TrackId track; };
 enum class TrackPlacement { before, after };
@@ -46,11 +60,12 @@ struct ImportAudioToTrack {
     timeline::ProjectFramePosition projectStart{0};
 };
 
-// First import without a pre-existing target. The application creates the
-// initial track transactionally only when the project has no audio tracks.
+// By default only an empty project can import without a target. Explicit
+// new-track imports prepare and commit track, source and clip together.
 struct ImportAudioFile {
     std::filesystem::path file;
     timeline::ProjectFramePosition projectStart{0};
+    bool newTrack{};
 };
 
 struct AddClip {
@@ -61,6 +76,13 @@ struct AddClip {
     timeline::SourceFramePosition sourceOffset{0.0};
 };
 
+struct EditRegionGain {
+    enum class Mode { reset, fadeIn, fadeOut, crossfade, ramp };
+    std::vector<clips::ClipId> clips;
+    Mode mode{};
+    double frames{};
+    float startGain{1}, endGain{1};
+};
 struct RemoveClip { clips::ClipId clip; };
 struct RemoveSource { media::SourceId source; };
 struct MoveClip {
@@ -103,6 +125,7 @@ struct DuplicateClips {
 };
 
 struct Play {};
+struct EditMarker { timeline::Marker marker; bool remove{}; };
 struct AddTempoChange { musical::MusicalTickPosition tick; musical::TempoBpm bpm; };
 struct MoveTempoChange { musical::TempoEventId id; musical::MusicalTickPosition tick; };
 struct SetTempo { musical::TempoEventId id; musical::TempoBpm bpm; };
@@ -120,6 +143,7 @@ struct DisableInputMonitoring {};
 struct ToggleInputMonitoring {};
 struct SetMonitorGain { audio::MonitorGainDb gain; };
 struct SetAudioBufferSize { std::uint32_t frames{}; };
+struct ApplyAudioDeviceConfiguration { audio::AudioDeviceConfiguration configuration; };
 struct SetRecordingOffset { std::int64_t projectFrames{}; };
 struct StartLoopbackLatencyTest {
     std::uint32_t inputChannel{};
@@ -140,8 +164,26 @@ struct GoToEnd {};
 struct Undo {};
 struct Redo {};
 struct SaveProject {};
-struct SaveProjectAs { std::filesystem::path path; };
-struct LoadProject { std::filesystem::path path; bool discardUnsaved{}; };
+struct SaveProjectAs {
+    // Existing programmatic Save As callers use the replace contract. File
+    // pickers must first try createNew, then request explicit replace consent.
+    enum class Mode { replace, createNew, recoveryCopy };
+    std::filesystem::path path;
+    Mode mode{Mode::replace};
+};
+struct LoadProject {
+    enum class Source { document, recoveryCopy, emptySession };
+    std::filesystem::path path;
+    bool discardUnsaved{};
+    Source source{Source::document};
+    std::filesystem::path relinkDirectory{};
+};
+struct SetTrackAutomation {
+    tracks::TrackId track;
+    mixer::GainDb gain;
+    mixer::Pan pan;
+    bool clear{};
+};
 struct SetTrackGain { tracks::TrackId track; mixer::GainDb gain; };
 struct SetTrackPan { tracks::TrackId track; mixer::Pan pan; };
 struct SetTrackMute { tracks::TrackId track; bool muted{}; };
@@ -202,7 +244,7 @@ using Command = std::variant<AddAudioTrack, DeleteAudioTrack, ReorderAudioTrack,
                              SetTrackRecordArmed, Record, CancelRecording,
                              AddBus, LoadAudioFile,
                              ImportAudioToTrack, ImportAudioFile,
-                             AddClip, RemoveClip,
+                             AddClip, EditRegionGain, RemoveClip,
                              RemoveSource, MoveClip, DuplicateClip, SplitClip,
                              TrimClipLeft, TrimClipRight, DeleteClip,
                              MoveClips, DeleteClips, DuplicateClips,
@@ -212,9 +254,10 @@ using Command = std::variant<AddAudioTrack, DeleteAudioTrack, ReorderAudioTrack,
                              SetMetronomeEnabled, SetMetronomeLevel,
                              EnableInputMonitoring, DisableInputMonitoring,
                              ToggleInputMonitoring, SetMonitorGain, SetAudioBufferSize,
+                             ApplyAudioDeviceConfiguration,
                              SetRecordingOffset, StartLoopbackLatencyTest,
                              CancelLoopbackLatencyTest,
-                             Play, Pause, Stop, SeekToProjectFrame, GoToStart,
+                             Play, Pause, Stop, SeekToProjectFrame, EditMarker, GoToStart,
                              GoToEnd, Undo, Redo, SaveProject, SaveProjectAs, LoadProject,
                              SetTrackGain, SetTrackPan, SetTrackMute,
                              SetTrackSolo, SetMasterGain,
@@ -224,7 +267,7 @@ using Command = std::variant<AddAudioTrack, DeleteAudioTrack, ReorderAudioTrack,
                              SetSendRoute, RemoveSend, SetSendLevel,
                              SetSendMute, AddProcessor, RemoveProcessor,
                              MoveProcessor, SetProcessorBypass,
-                             SetProcessorParameter>;
+                             SetProcessorParameter, SetTrackAutomation>;
 
 enum class CommandStatus {
     accepted,

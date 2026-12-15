@@ -126,6 +126,14 @@ std::shared_ptr<const PreparedWaveformData> WaveformCache::find(
     return found == entries_.end() ? nullptr : found->second.prepared;
 }
 
+void WaveformCache::erase(media::SourceId source) noexcept {
+    const auto found = entries_.find(source.value);
+    if (found == entries_.end()) return;
+    if (found->second.prepared) usedBytes_ -= found->second.prepared->approximateBytes;
+    entries_.erase(found);
+    ++revision_;
+}
+
 void WaveformCache::markError(media::SourceId source,
                               std::string diagnostic) {
     if (!source.isValid()) return;

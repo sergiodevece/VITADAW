@@ -12,8 +12,10 @@ std::string_view UndoableOperation::label() const noexcept {
         "history.splitClip", "history.trimClipLeft", "history.trimClipRight",
         "history.deleteClip", "history.tempo", "history.timeSignature",
         "history.loopRange", "history.addAudioTrack", "history.deleteAudioTrack",
-        "history.reorderAudioTrack", "history.moveClips",
-        "history.duplicateClips", "history.deleteClips", "history.recordAudio"};
+        "history.reorderAudioTrack", "history.moveClips", "history.regionGain",
+        "history.duplicateClips", "history.deleteClips", "history.recordAudio",
+        "history.marker", "history.trackAutomation"};
+    static_assert(std::size(labels) == std::variant_size_v<Payload>);
     return labels[payload.index()];
 }
 
@@ -32,11 +34,13 @@ std::size_t UndoableOperation::approximateMemoryBytes() const noexcept {
     };
     return std::visit([&](const auto& edit) -> std::size_t {
         using T = std::decay_t<decltype(edit)>;
-        if constexpr (std::is_same_v<T, AddAudioTrack>)
+        if constexpr (std::is_same_v<T, MarkerEdit>)
+            return edit.marker.name.capacity();
+        else if constexpr (std::is_same_v<T, AddAudioTrack>)
             return edit.created ? trackBytes(*edit.created) : 0;
         else if constexpr (std::is_same_v<T, DeleteAudioTrack>)
             return edit.removed ? trackBytes(*edit.removed) : 0;
-        else if constexpr (std::is_same_v<T, MoveClips>)
+        else if constexpr (std::is_base_of_v<MoveClips,T>)
             return (edit.before.capacity() + edit.after.capacity()) *
                    sizeof(project::ProjectState::ClipHistoryState);
         else if constexpr (std::is_same_v<T, DuplicateClips>)
@@ -45,12 +49,15 @@ std::size_t UndoableOperation::approximateMemoryBytes() const noexcept {
         else if constexpr (std::is_same_v<T, DeleteClips>)
             return edit.removed.capacity() *
                    sizeof(project::ProjectState::ClipHistoryState);
-        else if constexpr (std::is_same_v<T, RecordAudio>)
-            return edit.source.media.originalPath.native().size() +
-                   (edit.source.media.projectRelativePath
-                        ? edit.source.media.projectRelativePath->native().size() : 0) +
-                   (edit.source.media.fingerprint
-                        ? edit.source.media.fingerprint->sha256.capacity() : 0);
+        else if constexpr (std::is_same_v<T, RecordAudio>) {
+            const auto bytes = [](const media::MediaReference& media) {
+                return media.originalPath.native().size() +
+                    (media.projectRelativePath ? media.projectRelativePath->native().size() : 0) +
+                    (media.fingerprint ? media.fingerprint->sha256.capacity() : 0);
+            };
+            return bytes(edit.first.source.media) +
+                (edit.second ? sizeof(RecordedLane) + bytes(edit.second->source.media) : 0);
+        }
         return 0;
     }, payload);
 }
@@ -62,6 +69,28 @@ bool UndoableOperation::apply(project::ProjectState& candidate, bool forward) co
             auto map = candidate.musicalTime();
             if (!map.replace(forward ? edit.before : edit.after, forward ? edit.after : edit.before)) return false;
             candidate.setMusicalTime(std::move(map));
+            return true;
+        } else if constexpr (std::is_same_v<T, AutomationEdit>) {
+            auto* track = candidate.findTrackMutable(edit.track);
+            const auto& target = forward ? edit.after : edit.before;
+            if (!track || track->automation != (forward ? edit.before : edit.after) ||
+                (target && !target->isValid())) return false;
+            track->automation = target;
+            return true;
+        } else if constexpr (std::is_same_v<T, MarkerEdit>) {
+            auto& list = candidate.markers_;
+            if (!edit.marker.isValid()) return false;
+            const auto frame = edit.marker.frame;
+            const auto it = std::lower_bound(list.begin(), list.end(), frame.value,
+                [](const auto& marker, auto position) { return marker.frame.value < position; });
+            if (forward == edit.remove) {
+                if (it == list.end() || *it != edit.marker) return false;
+                list.erase(it);
+            } else {
+                if (list.size() >= timeline::maximumMarkers ||
+                    (it != list.end() && it->frame == frame)) return false;
+                list.insert(it, edit.marker);
+            }
             return true;
         } else if constexpr (std::is_same_v<T, LoopRangeEdit>) {
             const auto& expected = forward ? edit.before : edit.after;
@@ -82,7 +111,7 @@ bool UndoableOperation::apply(project::ProjectState& candidate, bool forward) co
             return candidate.reorderHistoryTrack(
                 edit.track, forward ? edit.beforeIndex : edit.afterIndex,
                 forward ? edit.afterIndex : edit.beforeIndex);
-        } else if constexpr (std::is_same_v<T, MoveClips>) {
+        } else if constexpr (std::is_base_of_v<MoveClips,T>) {
             return candidate.replaceHistoryClips(
                 forward ? std::span<const project::ProjectState::ClipHistoryState>{edit.before}
                         : std::span<const project::ProjectState::ClipHistoryState>{edit.after},
@@ -97,11 +126,12 @@ bool UndoableOperation::apply(project::ProjectState& candidate, bool forward) co
                 ? candidate.deleteHistoryClips(edit.removed)
                 : candidate.restoreHistoryClips(edit.removed);
         } else if constexpr (std::is_same_v<T, RecordAudio>) {
-            return forward
-                ? candidate.restoreHistoryRecording(edit.track, edit.source,
-                                                    edit.clip)
-                : candidate.deleteHistoryRecording(edit.track, edit.source,
-                                                   edit.clip);
+            const auto applyLane = [&](const RecordedLane& lane) {
+                return forward
+                    ? candidate.restoreHistoryRecording(lane.track, lane.source, lane.clip)
+                    : candidate.deleteHistoryRecording(lane.track, lane.source, lane.clip);
+            };
+            return applyLane(edit.first) && (!edit.second || applyLane(*edit.second));
         } else if constexpr (std::is_same_v<T, MoveClip>) {
             return candidate.transferHistoryClip(
                 forward ? edit.beforeTrack : edit.afterTrack,

@@ -188,6 +188,37 @@ int main() {
               oneStereo.channels[1] == stereoRight,
           "one stereo clip must preserve channels");
 
+    // Automation uses project position, not a local block or export offset.
+    auto automated = monoSpec;
+    auto& lane = automated.tracks.front();
+    lane.mix = mixer::prepareLinear(0.5F, {-1.0F});
+    lane.automation = mixer::TrackAutomation{{4}, {0.0F}, {1.0F}};
+    const auto sweep = render(automated, std::span{&mono, 1}, 0, 8, 3);
+    check(sweep.success() && sweep.channels == renderRealtimeEquivalent(
+              automated, std::span{&mono, 1}, 0, 8, 5), "RT/offline automation is independent of partition");
+    checkNear(sweep.channels[0][0], 0.5F, "start at initial fader and pan");
+    checkNear(sweep.channels[1][0], 0.0F, "left start");
+    checkNear(sweep.channels[0][2], 3.0F * 0.75F * centre, "interpolated mono left");
+    checkNear(sweep.channels[1][2], 3.0F * 0.75F * centre, "interpolated mono right");
+    checkNear(sweep.channels[0][4], 0.0F, "right endpoint");
+    checkNear(sweep.channels[1][4], 5.0F, "unity gain endpoint");
+    checkNear(sweep.channels[1][7], 8.0F, "endpoint persists");
+    const auto seek = render(automated, std::span{&mono, 1}, 2, 6, 2, 16);
+    check(seek.success(), "sample-rate conversion with automation");
+    checkNear(seek.channels[0][0], sweep.channels[0][2], "seek enters correct project position");
+    checkNear(seek.channels[1][4], sweep.channels[1][4], "rate-independent endpoint");
+    lane.automation->end.value = 0;
+    check(!render(automated, std::span{&mono, 1}, 0, 8).success(), "invalid prepared ramp rejected");
+    auto balanced = stereoSpec;
+    balanced.tracks[0].mix = mixer::prepareLinear(1.0F, {-1.0F});
+    balanced.tracks[0].automation = mixer::TrackAutomation{{2}, {0.0F}, {1.0F}};
+    auto balance = render(balanced, std::span{&stereo, 1}, 0, 4, 2);
+    check(balance.success(), "stereo balance renders");
+    checkNear(balance.channels[0][1], stereoLeft[1], "stereo centre preserves left unity");
+    checkNear(balance.channels[1][1], stereoRight[1], "stereo centre preserves right unity");
+    checkNear(balance.channels[0][2], 0.0F, "stereo balance suppresses far side");
+    checkNear(balance.channels[1][2], stereoRight[2], "stereo balance preserves near side");
+
     // C/D: tracks sum independently and overlapping clips use the same additive
     // semantics as realtime playback. Track gain is part of that shared path.
     const std::vector<float> half(8, 0.5F);

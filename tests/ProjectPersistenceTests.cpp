@@ -1,5 +1,7 @@
 #include "vitadaw/application/DawApplication.h"
 #include "vitadaw/application/ProjectSession.h"
+#include "vitadaw/application/ProjectSafety.h"
+#include "vitadaw/platform/files/RecoveryStorage.h"
 #include "vitadaw/audio/RealtimeAudioEngine.h"
 #include "vitadaw/persistence/ProjectPersistence.h"
 #include "vitadaw/processors/GainProcessor.h"
@@ -43,6 +45,10 @@ public:
         if (i->second.size() > limit) return {{PersistenceCode::fileTooLarge, PersistencePhase::read}, {}};
         auto view = std::as_bytes(std::span{i->second.data(), i->second.size()});
         return {{}, {view.begin(), view.end()}};
+    }
+    PersistenceResult createExclusive(const std::filesystem::path& path, std::string_view data) override {
+        if (content.contains(path)) return {PersistenceCode::destinationExists, PersistencePhase::replace};
+        return replace(path, data);
     }
     PersistenceResult replace(const std::filesystem::path& path, std::string_view data) override {
         if (fault != PersistencePhase::none && fault != PersistencePhase::durability)
@@ -165,11 +171,27 @@ void codecTests() {
     const auto p = complex(); const auto original = encode(p);
     const auto written = nlohmann::json::parse(original);
     check(written.at("schemaVersion") == 3 &&
-              written.at("writerAppVersion") == "0.7.1",
-      "newly written project reports schema v3 and VitaDAW 0.7.1");
+              written.at("writerAppVersion") == VITADAW_VERSION,
+      "newly written project reports schema v3 and current VitaDAW build version");
     check(original.find("metronome") == std::string::npos,
           "metronome enabled and level are not project persistence fields");
     check(original == encode(p), "deterministic bytes");
+    {
+        auto doc=p.documentData();
+        doc.tracks[0].clips[0].envelope={500,10,100,100,0.5F,0.25F};
+        auto edited=project::ProjectState::fromDocumentData(doc);
+        check(bool(edited),"valid edited clip envelope");
+        const auto bytes=encode(*edited);
+        auto parsed=nlohmann::json::parse(bytes);
+        auto round=deserializeProject(bytes);
+        check(parsed.at("schemaVersion")==4 && round.result.success() &&
+              encode(*round.project)==bytes,"v4 region gain and offset round trip");
+        parsed["tracks"][0]["clips"][0]["envelope"]["out"]=800;
+        check(!deserializeProject(parsed.dump()).result.success(),"reject invalid v4 overlap lengths");
+        auto impostor=written;
+        impostor["schemaVersion"]=4;
+        check(!deserializeProject(impostor.dump()).result.success(),"v4 must declare envelope slots");
+    }
     auto loaded = deserializeProject(original); check(loaded.result.success(), "complex deserialize");
     check(encode(*loaded.project) == original, "full canonical model equality including every field/counter");
     check(loaded.project->tracks()[0].clips == p.tracks()[0].clips, "fractional clip values exact");
@@ -222,7 +244,7 @@ void codecTests() {
     };
     reject(original.substr(0, original.size()/2), PersistenceCode::parseError);
     reject(changed(original,"VitaDAWProject","WrongProject"), PersistenceCode::schemaValidationFailed);
-    reject(changed(original,"\"schemaVersion\": 3","\"schemaVersion\": 4"), PersistenceCode::unsupportedSchema);
+    reject(changed(original,"\"schemaVersion\": 3","\"schemaVersion\": 5"), PersistenceCode::unsupportedSchema);
     reject(changed(original,"\"schemaVersion\": 3","\"schemaVersion\": 3,\"schemaVersion\":3"), PersistenceCode::schemaValidationFailed);
     reject(changed(original,"\"schemaVersion\": 3","\"schemaVersion\": 3,\"futureField\":true"), PersistenceCode::schemaValidationFailed);
     reject(changed(original,"\"id\": \"1\"","\"id\": \"01\""), PersistenceCode::schemaValidationFailed);
@@ -450,12 +472,158 @@ void musicalTransactions() {
     invoke(LoadProject{"/new.vitadaw"});check(app.musicalTime().tempoAt(timeline::ProjectFramePosition{0}).value.value==123.456,"load prepared musical map");
 }
 
+void projectSafetyTests() {
+    using namespace commands;
+    using Source = LoadProject::Source;
+    using Mode = SaveProjectAs::Mode;
+    using Phase = audio::RecordingPhase;
+    using Playback = transport::PlaybackState;
+    using Action = application::CloseAction;
+    using Schedule = application::AutosaveSchedule;
+    using namespace std::chrono_literals;
+    Schedule schedule;
+    const auto t = Schedule::Clock::time_point{};
+    check(application::closeAction(Phase::idle, false) == Action::quit &&
+          application::closeAction(Phase::complete, true) == Action::confirmDiscard,
+          "clean quit vs dirty quit");
+    check(!schedule.due(t, true, 1, Phase::idle, Playback::stopped), "first edit starts timer");
+    for (auto phase : {Phase::prepared, Phase::capturing, Phase::finalizing}) {
+        check(application::closeAction(phase, false) == Action::waitForRecording &&
+              application::closeAction(phase, true) == Action::waitForRecording &&
+              !schedule.due(t + 61s, true, 2, phase, Playback::stopped), "capture defers quit and save");
+    }
+    check(!schedule.due(t + 62s, true, 2, Phase::complete, Playback::playing) &&
+          !schedule.due(t + 63s, true, 2, Phase::complete, Playback::paused) &&
+          schedule.due(t + 64s, true, 2, Phase::complete, Playback::stopped),
+          "deferred snapshot on stop");
+    check(!schedule.due(t + 65s, true, 2, Phase::idle, Playback::stopped) &&
+          schedule.due(t + 124s, true, 2, Phase::idle, Playback::stopped), "bounded retry");
+    schedule.saved(2);
+    check(!schedule.due(t + 250s, true, 2, Phase::idle, Playback::stopped) &&
+          !schedule.due(t + 251s, true, 3, Phase::idle, Playback::stopped) &&
+          !schedule.due(t + 311s, false, 3, Phase::idle, Playback::stopped), "skip unchanged and clean");
+
+    Files f;
+    const auto original = encode(complex());
+    f.content["/session/project.vitadaw"] = original;
+    f.content["/session/media/a.wav"] = "A";
+    Engine engine{f};
+    application::DawApplication app{engine, timeline::SampleRate{44100}, f};
+    auto invoke = [&](Command command, PersistenceCode expected = PersistenceCode::success) {
+        const auto result = app.handle(command);
+        check(result.persistence.code == expected &&
+              (result.status == CommandStatus::accepted) == (expected == PersistenceCode::success),
+              "project safety command status");
+    };
+    invoke(LoadProject{"/session/project.vitadaw"});
+    invoke(MoveClip{{1}, {50}});
+    const auto dirtyBytes = encode(app.project());
+    const auto revision = app.timelineRevision();
+    const auto token = app.session().savedStateToken;
+    const SaveProjectAs snapshot{"/checkpoints/take.autosave", Mode::recoveryCopy};
+    invoke(SaveProjectAs{"/session/project.vitadaw", Mode::createNew}, PersistenceCode::destinationExists);
+    invoke(SaveProjectAs{"/session/media/a.wav"}, PersistenceCode::mediaChanged);
+    invoke(SaveProjectAs{"/session/project.vitadaw", Mode::recoveryCopy}, PersistenceCode::schemaValidationFailed);
+    invoke(SaveProjectAs{snapshot.path}, PersistenceCode::schemaValidationFailed);
+    f.fault = PersistencePhase::flush;
+    invoke(snapshot, PersistenceCode::ioError);
+    check(!f.content.contains(snapshot.path), "failed checkpoint not published");
+    f.fault = {};
+    invoke(snapshot);
+    const auto checkpoint = f.content.at(snapshot.path);
+    invoke(snapshot, PersistenceCode::destinationExists);
+    check(f.content.at("/session/project.vitadaw") == original && f.content.at(snapshot.path) == checkpoint &&
+          app.session().projectFilePath == "/session/project.vitadaw" &&
+          app.session().savedStateToken == token && app.timelineRevision() == revision &&
+          app.session().dirty() && app.canUndo(), "snapshot leaves document and session untouched");
+
+    invoke(LoadProject{{}, false, Source::emptySession}, PersistenceCode::unsavedChanges);
+    invoke(LoadProject{snapshot.path, false, Source::recoveryCopy}, PersistenceCode::unsavedChanges);
+    engine.failCommit = true;
+    invoke(LoadProject{{}, true, Source::emptySession}, PersistenceCode::preparationFailed);
+    check(encode(app.project()) == dirtyBytes && app.timelineRevision() == revision, "failed new is atomic");
+    engine.failCommit = false;
+    invoke(LoadProject{{}, true, Source::emptySession});
+    check(app.project().tracks().empty() && app.project().sources().empty() && !app.session().dirty() &&
+          app.session().projectFilePath.empty() && !app.canUndo() && app.project().sampleRate().hertz() == 48000,
+          "blank document clean, unnamed, preserves sample rate");
+    invoke(LoadProject{snapshot.path, false, Source::recoveryCopy});
+    check(encode(app.project()) == dirtyBytes && app.session().dirty() &&
+          app.session().projectFilePath.empty(), "restored document cannot overwrite recovery copy");
+    invoke(SaveProject{}, PersistenceCode::savePathRequired);
+    invoke(SaveProjectAs{"/session/restored.vitadaw", Mode::createNew});
+    check(f.content.at("/session/restored.vitadaw") == dirtyBytes &&
+          f.content.at(snapshot.path) == checkpoint && !app.session().dirty(), "recovery saved as separate project");
+
+    f.content.erase("/session/media/a.wav");
+    f.content["/relocated/a.wav"] = "B";
+    const auto* plan = engine.active.get();
+    const LoadProject relink{"/session/project.vitadaw", false, Source::document, "/relocated"};
+    invoke(LoadProject{relink.path, false, Source::document, "relative"}, PersistenceCode::schemaValidationFailed);
+    invoke(relink, PersistenceCode::mediaChanged);
+    check(engine.active.get() == plan && encode(app.project()) == dirtyBytes, "wrong relink hash preserves session");
+    f.content["/relocated/a.wav"] = "A";
+    invoke(relink);
+    check(app.project().sources()[0].media.originalPath == "/relocated/a.wav" && app.session().dirty() &&
+          f.content.at(relink.path) == original, "verified relink remains unsaved");
+    invoke(SaveProjectAs{"/session/relinked.vitadaw", Mode::createNew});
+    invoke(LoadProject{"/session/relinked.vitadaw"});
+    check(!app.session().dirty() && app.project().sources()[0].media.originalPath == "/relocated/a.wav" &&
+          engine.render() > 0, "relinked path persists and real engine renders expected signal");
+}
+
 void nativeFiles() {
 #ifdef __APPLE__
     std::array<char,64> pattern{};std::string prefix="/tmp/vitadaw-persistence-XXXXXX";std::copy(prefix.begin(),prefix.end(),pattern.begin());
     const auto* name=::mkdtemp(pattern.data());check(name,"temp test directory");std::filesystem::path directory{name};
     const auto path=directory/"project.vitadaw";
     platform::files::NativeProjectFileIO io;check(io.replace(path,"old").success(),"native durable replace");
+    const auto recovery = directory / "Recovery";
+    check(platform::files::prepareRecoveryDirectory(recovery) == PersistenceCode::success,
+          "recovery storage created under isolated fixture");
+    const auto session = directory / "live.vitadaw";
+    const auto checkpoint = recovery / "session.autosave";
+    Files mediaFiles;
+    Engine fakeDevice{mediaFiles};
+    application::DawApplication app{fakeDevice, timeline::SampleRate{48000}, io};
+    auto accepted = [&](commands::Command command) {
+        return app.handle(command).status == commands::CommandStatus::accepted;
+    };
+    using Mode = commands::SaveProjectAs::Mode;
+    using Source = commands::LoadProject::Source;
+    check(accepted(commands::SaveProjectAs{session, Mode::createNew}) &&
+          accepted(commands::AddAudioTrack{"Checkpoint test"}) &&
+          accepted(commands::SaveProjectAs{checkpoint, Mode::recoveryCopy}) &&
+          accepted(commands::LoadProject{session, true}) && app.project().tracks().empty() &&
+          accepted(commands::LoadProject{checkpoint, false, Source::recoveryCopy}) &&
+          app.project().tracks().size() == 1 && app.session().dirty() && app.session().projectFilePath.empty(),
+          "disk round trip: recovery contains edits, saved project unchanged");
+    std::filesystem::remove(checkpoint);
+    std::filesystem::remove(session);
+    const auto alias = directory / "Alias";
+    std::filesystem::create_directory_symlink(recovery, alias);
+    check(platform::files::prepareRecoveryDirectory(alias) == PersistenceCode::permissionDenied,
+          "checkpoint directory cannot be a symlink");
+    std::filesystem::remove(alias);
+    const auto large = recovery / "full.autosave";
+    std::ofstream{large} << "fixture";
+    std::filesystem::resize_file(large, 256ULL * 1024 * 1024);
+    check(platform::files::prepareRecoveryDirectory(recovery) == PersistenceCode::capacityExceeded &&
+          std::filesystem::exists(large), "recovery capacity limit preserves prior checkpoints");
+    std::filesystem::remove(large);
+    std::filesystem::remove(recovery);
+    const auto copy = directory / "safe.autosave";
+    check(io.createExclusive(copy, "first").success(), "native exclusive publication succeeds");
+    check(io.createExclusive(copy, "second").code == PersistenceCode::destinationExists, "collision blocked atomically");
+    auto prior = io.read(copy, 100);
+    check(prior.result.success() && std::string(reinterpret_cast<const char*>(prior.bytes.data()), prior.bytes.size()) == "first",
+          "exclusive collision preserves previous bytes");
+    std::filesystem::remove(copy);
+    std::filesystem::create_symlink(path, copy);
+    check(io.createExclusive(copy, "new").code == PersistenceCode::destinationExists &&
+          std::filesystem::is_symlink(copy) && platform::files::verifyFingerprint(path, hash("old")).success(),
+          "exclusive publication leaves symlink and target untouched");
+    std::filesystem::remove(copy);
     for(auto phase:{PersistencePhase::tempCreate,PersistencePhase::write,PersistencePhase::flush,PersistencePhase::replace,PersistencePhase::durability}){
         platform::files::NativeProjectFileIO faulty{phase};auto r=faulty.replace(path,"new");check(!r.success(),"native fault delivered");
         auto read=io.read(path,100);check(read.result.success(),"read survives save failure");
@@ -498,4 +666,4 @@ void* operator new(std::size_t bytes) {
 void operator delete(void* p) noexcept {if(realtime&&p)++rtDestructions;std::free(p);}
 void* operator new[](std::size_t n){return ::operator new(n);}
 void operator delete[](void*p)noexcept{::operator delete(p);}
-int main(){codecTests();metronomeSessionResetTests();sessionTests();musicalTransactions();nativeFiles();allocationRollback();std::cout<<"Project persistence passed\n";}
+int main(){codecTests();metronomeSessionResetTests();sessionTests();musicalTransactions();projectSafetyTests();nativeFiles();allocationRollback();std::cout<<"Project persistence passed\n";}

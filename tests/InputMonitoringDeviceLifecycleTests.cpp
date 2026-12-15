@@ -1,6 +1,7 @@
 #include "vitadaw/application/DawApplication.h"
 #include "vitadaw/commands/CommandDispatcher.h"
 #include "vitadaw/platform/juce/JuceAudioDeviceAdapter.h"
+#include <juce_audio_formats/juce_audio_formats.h>
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,8 @@ namespace {
 constexpr auto deviceTypeName = "VitaDAW monitoring test device";
 constexpr auto inputName = "VitaDAW monitoring test input";
 constexpr auto outputName = "VitaDAW monitoring test output";
+constexpr auto alternateInputName = "VitaDAW second test input";
+constexpr auto alternateOutputName = "VitaDAW second test output";
 
 void check(bool condition, const char* message) {
     if (!condition) {
@@ -43,7 +46,7 @@ public:
         return inputChannelsAvailable_ == 2 ? juce::StringArray{"Input 1", "Input 2"}
                                             : juce::StringArray{"Input 1"};
     }
-    juce::Array<double> getAvailableSampleRates() override { return {44100.0, 48000.0}; }
+    juce::Array<double> getAvailableSampleRates() override { return supportedRates; }
     juce::Array<int> getAvailableBufferSizes() override {
         juce::Array<int> sizes;
         for (const auto size : availableBufferSizes_) sizes.add(size);
@@ -82,6 +85,10 @@ public:
     void start(juce::AudioIODeviceCallback* callback) override {
         callback_ = callback;
         playing_ = true;
+        if (sharedFailStartAttempts != nullptr && *sharedFailStartAttempts > 0) {
+            --*sharedFailStartAttempts;
+            playing_ = false;
+        }
         if (callback_ != nullptr) callback_->audioDeviceAboutToStart(this);
     }
     void stop() override {
@@ -168,6 +175,7 @@ public:
     }
 
     bool rejectInputOpen{};
+    juce::Array<double> supportedRates{44100.0, 48000.0, 96000.0};
     int openCount{};
     float lastOutput{};
     int effectiveBufferOverride{};
@@ -176,6 +184,7 @@ public:
     int effectiveOutputChannelCountOverride{-1};
     int failOpenAttempts{};
     int* sharedFailOpenAttempts{};
+    int* sharedFailStartAttempts{};
     int inputLatency{48};
     int outputLatency{96};
     int currentBufferSizeQueries{};
@@ -205,6 +214,9 @@ public:
 
     void scanForDevices() override {}
     juce::StringArray getDeviceNames(bool wantInput) const override {
+        if (selectionDevices && wantInput && hideAlternateInput) return {inputName};
+        if (selectionDevices) return wantInput ? juce::StringArray{inputName, alternateInputName}
+                                              : juce::StringArray{outputName, alternateOutputName};
         return wantInput ? juce::StringArray{inputName} : juce::StringArray{outputName};
     }
     int getDefaultDeviceIndex(bool) const override { return 0; }
@@ -212,7 +224,7 @@ public:
     bool hasSeparateInputsAndOutputs() const override { return true; }
     juce::AudioIODevice* createDevice(const juce::String& output,
                                       const juce::String& input) override {
-        if (output != outputName || (input != inputName && input.isNotEmpty())) return nullptr;
+        if (!getDeviceNames(false).contains(output) || (!getDeviceNames(true).contains(input) && input.isNotEmpty())) return nullptr;
         auto* device = new VirtualAudioDevice(
             inputs_, rejectInputOpen, input.isNotEmpty(), &lastDevice);
         device->setSupportedBufferSizes(supportedBufferSizes);
@@ -221,19 +233,25 @@ public:
         device->effectiveInputChannelCountOverride = effectiveInputChannelCountOverride;
         device->effectiveOutputChannelCountOverride = effectiveOutputChannelCountOverride;
         device->sharedFailOpenAttempts = &failOpenAttempts;
+        device->sharedFailStartAttempts = &failStartAttempts;
         device->inputLatency = inputLatency;
         device->outputLatency = outputLatency;
+        if (restrictedAlternateRates && input == alternateInputName) device->supportedRates = {48000.0};
         return device;
     }
 
     VirtualAudioDevice* lastDevice{};
     bool rejectInputOpen{};
+    bool selectionDevices{};
+    bool hideAlternateInput{};
+    bool restrictedAlternateRates{};
     std::vector<int> supportedBufferSizes{16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
     int effectiveBufferOverride{};
     double effectiveSampleRateOverride{};
     int effectiveInputChannelCountOverride{-1};
     int effectiveOutputChannelCountOverride{-1};
     int failOpenAttempts{};
+    int failStartAttempts{};
     int inputLatency{48};
     int outputLatency{96};
 
@@ -365,6 +383,12 @@ public:
     static std::uint64_t thirdLoopbackEmission(
         const JuceAudioDeviceAdapter& adapter) {
         return adapter.loopbackProbe_.emittedFrames()[2];
+    }
+    static void completedCalibration(JuceAudioDeviceAdapter& adapter) {
+        adapter.loopbackLatencyReadModel_.sessionId = 42;
+        adapter.loopbackLatencyReadModel_.status = audio::LoopbackLatencyStatus::completed;
+        adapter.loopbackLatencyReadModel_.configurationStillCurrent = true;
+        adapter.loopbackLatencyReadModel_.measuredRoundTripFrames = 128;
     }
 };
 
@@ -1745,10 +1769,298 @@ void loopbackDeviceLossAndRollbackFailureAreSafe() {
     }
 }
 
+struct AudioSelectionFixture {
+    Adapter adapter;
+    application::DawApplication app{adapter, timeline::SampleRate{48000.0}};
+    commands::CommandDispatcher dispatcher{app};
+    VirtualAudioDeviceType* type{};
+    AudioSelectionFixture() {
+        check(Access::openOutputOnly(adapter, 2, type), "open Audio Settings fixture");
+        type->selectionDevices = true;
+    }
+    ~AudioSelectionFixture() { adapter.shutdown(); }
+    audio::AudioDeviceConfiguration request(double rate = 48000.0, std::uint32_t buffer = 256) {
+        return {alternateInputName, outputName, rate, buffer};
+    }
+    void project() {
+        const auto file = std::filesystem::temp_directory_path() /
+            ("vitadaw-device-selection-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".vitadaw");
+        check(dispatcher.dispatch(commands::AddAudioTrack{"Selected input"}).status == commands::CommandStatus::accepted &&
+              dispatcher.dispatch(commands::SaveProjectAs{file}).status == commands::CommandStatus::accepted &&
+              dispatcher.dispatch(commands::SetTrackRecordArmed{{1}, true}).status == commands::CommandStatus::accepted,
+              "prepare selected-input Recording project");
+    }
+};
+
+void audioSelectionEnumeration() {
+    AudioSelectionFixture f;
+    const auto before = f.app.audioDeviceConfiguration();
+    check(before.canApply && before.configurationAvailable && before.effective.inputDeviceName.empty() &&
+          before.effective.outputDeviceName == outputName && before.effective.activeInputChannels == 0 &&
+          before.effective.sampleRate == 48000.0 && before.effective.bufferSize == 256 &&
+          before.inputDevices == std::vector<std::string>{inputName, alternateInputName} &&
+          before.outputDevices == std::vector<std::string>{outputName, alternateOutputName},
+          "configuration enumerates distinct I/O and reports the effective output-only setup");
+    auto* productive = f.type->lastDevice;
+    const auto caps = f.app.audioDeviceCapabilities(alternateInputName, outputName);
+    check(caps.errorMessage.empty() && caps.sampleRates == std::vector<double>{44100, 48000, 96000} &&
+          caps.inputChannels == 2 && caps.outputChannels == 2 && !caps.bufferSizes.empty() &&
+          productive == f.type->lastDevice && before.effective == f.app.audioDeviceConfiguration().effective,
+          "capability queries never open or replace the productive device");
+    f.type->restrictedAlternateRates = true;
+    check(f.app.audioDeviceCapabilities(alternateInputName, outputName).sampleRates == std::vector<double>{48000} &&
+          !f.app.audioDeviceCapabilities("missing input", outputName).errorMessage.empty(),
+          "compatible rates follow the selected pair and missing devices are explicit errors");
+    auto invalid = f.request(96000);
+    check(!f.adapter.applyAudioDeviceConfiguration(invalid).success &&
+          before.effective == f.app.audioDeviceConfiguration().effective,
+          "incompatible rate is rejected without mutating the effective configuration");
+    f.type->restrictedAlternateRates = false;
+    check(f.dispatcher.dispatch(commands::ApplyAudioDeviceConfiguration{f.request(44100, 512)}).status == commands::CommandStatus::accepted,
+          "Stopped accepts Audio Settings through the command architecture");
+    const auto applied = f.app.audioDeviceConfiguration();
+    check(applied.effective.inputDeviceName == alternateInputName && applied.effective.outputDeviceName == outputName &&
+          applied.effective.sampleRate == 44100 && applied.effective.bufferSize == 512 &&
+          applied.effective.activeInputChannels == 2 && Access::blockCapacity(f.adapter) == 512,
+          "selected independent devices, effective rate and block capacity are installed");
+    f.type->hideAlternateInput = true;
+    check(!f.adapter.prepareInputMonitoring().success(), "missing selected input never silently enables Monitoring on the default");
+    const auto missing = f.adapter.prepareRecording({{1}, media::AudioChannelLayout::mono,
+        std::filesystem::temp_directory_path() / "vitadaw-missing-selected-input.vitadaw", timeline::SampleRate{48000}, {0}});
+    check(!missing.success(), "missing selected input never silently records the default");
+}
+
+void audioSelectionAdmission() {
+    AudioSelectionFixture f;
+    f.project();
+    check(f.dispatcher.dispatch(commands::SetMetronomeEnabled{true}).status == commands::CommandStatus::accepted,
+          "prepare playable admission fixture");
+    Access::device(*f.type).render(0);
+    check(f.dispatcher.dispatch(commands::Play{}).status == commands::CommandStatus::accepted,
+          "queue Play before Apply admission");
+    check(!f.adapter.applyAudioDeviceConfiguration(f.request()).success,
+          "queued Play also rejects Apply before the first callback");
+    Access::device(*f.type).render(0); f.app.synchroniseTransport();
+    check(f.dispatcher.dispatch(commands::ApplyAudioDeviceConfiguration{f.request()}).status == commands::CommandStatus::rejected,
+          "Playing rejects Apply");
+    check(f.dispatcher.dispatch(commands::Pause{}).status == commands::CommandStatus::accepted, "pause admission fixture");
+    Access::device(*f.type).render(0); f.app.synchroniseTransport();
+    check(!f.adapter.applyAudioDeviceConfiguration(f.request()).success, "Paused requires Stop before Apply");
+    check(f.dispatcher.dispatch(commands::Stop{}).status == commands::CommandStatus::accepted, "stop admission fixture");
+    check(!f.adapter.applyAudioDeviceConfiguration(f.request()).success,
+          "queued Stop is insufficient until the actual callback transport is stopped");
+    Access::device(*f.type).render(0); f.app.synchroniseTransport();
+    check(f.dispatcher.dispatch(commands::Record{}).status == commands::CommandStatus::accepted, "prepare real Record admission");
+    check(!f.adapter.applyAudioDeviceConfiguration(f.request()).success, "prepared Recording rejects Apply");
+    Access::device(*f.type).render(0.25F);
+    check(!f.adapter.applyAudioDeviceConfiguration(f.request()).success &&
+          f.dispatcher.dispatch(commands::ApplyAudioDeviceConfiguration{f.request()}).status == commands::CommandStatus::rejected,
+          "capturing rejects Apply through adapter and application");
+    check(f.dispatcher.dispatch(commands::Stop{}).status == commands::CommandStatus::accepted, "stop Recording admission fixture");
+    Access::device(*f.type).render(0.25F);
+    check(!f.adapter.applyAudioDeviceConfiguration(f.request()).success,
+          "stopped producer with writer/publication still pending rejects Apply during finalization");
+    f.app.synchroniseTransport();
+    check(f.app.audioDeviceConfiguration().canApply, "Apply resumes after Recording finalization");
+    check(f.dispatcher.dispatch(commands::StartLoopbackLatencyTest{0, 0}).status == commands::CommandStatus::accepted,
+          "start loopback admission fixture");
+    check(!f.adapter.applyAudioDeviceConfiguration(f.request()).success &&
+          f.dispatcher.dispatch(commands::ApplyAudioDeviceConfiguration{f.request()}).status == commands::CommandStatus::rejected,
+          "active loopback rejects Apply");
+    check(f.dispatcher.dispatch(commands::CancelLoopbackLatencyTest{}).status == commands::CommandStatus::accepted,
+          "cancel admission loopback");
+    f.app.synchroniseTransport(); // Complete the existing asynchronous loopback rollback first.
+    check(f.app.audioDeviceConfiguration().canApply, "cancelled loopback cleanup restores Apply admission");
+    const auto preflight = f.adapter.prepareRecording({{1}, media::AudioChannelLayout::mono,
+        std::filesystem::temp_directory_path() / "vitadaw-audio-settings-uncommitted-take.vitadaw",
+        timeline::SampleRate{48000}, {0}});
+    check(preflight.success() && f.adapter.tryRequestRecord(preflight.request).accepted,
+          "prepare publication-pending admission fixture");
+    Access::device(*f.type).render(0.25F);
+    check(f.adapter.tryRequestStop().accepted, "stop publication-pending take");
+    Access::device(*f.type).render(0.25F); f.adapter.serviceRecording();
+    auto finalized = f.adapter.finalizeRecording();
+    check(finalized.success() && !f.adapter.applyAudioDeviceConfiguration(f.request()).success,
+          "closed WAV awaiting application commit still rejects Apply after the writer is released");
+    f.adapter.confirmRecordingCommit();
+    const auto afterCommit = f.app.audioDeviceConfiguration();
+    if (!afterCommit.canApply) std::cerr << afterCommit.diagnostic << " | engine=" << static_cast<int>(Access::deviceState(f.adapter))
+        << " actual=" << static_cast<int>(Access::snapshot(f.adapter).playback)
+        << " projected=" << static_cast<int>(f.adapter.projectedTransportSnapshot().playback) << '\n';
+    check(afterCommit.canApply, "Apply resumes after explicit take commit");
+    Access::reportDeviceError(f.adapter);
+    check(!f.adapter.applyAudioDeviceConfiguration(f.request()).success,
+          "pending device lifecycle event rejects Apply before polling cleanup");
+    f.adapter.pollDeviceLifecycle();
+    check(!f.adapter.applyAudioDeviceConfiguration(f.request()).success,
+          "device error cannot be silently recovered by Apply (R-2 is separate)");
+}
+
+void audioSelectionNegotiation() {
+    AudioSelectionFixture f;
+    f.project();
+    f.type->effectiveBufferOverride = 192;
+    f.type->effectiveSampleRateOverride = 44100;
+    const auto result = f.adapter.applyAudioDeviceConfiguration(f.request(96000, 512));
+    const auto model = f.app.audioDeviceConfiguration();
+    check(result.success && model.effective.sampleRate == 44100 && model.effective.bufferSize == 192 &&
+          model.effective.inputDeviceName == alternateInputName && model.canApply &&
+          Access::blockCapacity(f.adapter) == 192 && f.app.deviceLatencyReadModel().sampleRateHz == 44100,
+          "UI read model and Core certify driver-effective values even when they differ from the request");
+    check(f.app.project().sampleRate().hertz() == 48000 && !f.app.inputMonitoringEnabled() &&
+          !Access::monitoringDemand(f.adapter), "negotiation preserves project clock and manual Monitoring OFF");
+    check(f.dispatcher.dispatch(commands::Record{}).status == commands::CommandStatus::accepted,
+          "Recording accepts the negotiated device configuration");
+    for (int block = 0; block < 4; ++block) Access::device(*f.type).render(0.25F, 192);
+    check(Access::recording(f.adapter).deviceSampleRate.hertz() == 44100,
+          "subsequent capture uses the effective 44.1 kHz, never the requested 96 kHz");
+    check(f.dispatcher.dispatch(commands::Stop{}).status == commands::CommandStatus::accepted,
+          "stop negotiated-rate take");
+    Access::device(*f.type).render(0.25F, 192); f.app.synchroniseTransport();
+    check(f.app.recordingPhase() == audio::RecordingPhase::complete,
+          "negotiated-rate take publishes normally");
+    juce::WavAudioFormat format;
+    std::unique_ptr<juce::AudioFormatReader> wav{format.createReaderFor(new juce::FileInputStream(
+        juce::File{f.app.project().sources().back().media.originalPath.string()}), true)};
+    check(wav && wav->sampleRate == 44100 && wav->lengthInSamples == 768,
+          "the WAV header also uses negotiated rate with exact raw frame length");
+}
+
+void audioSelectionRollbackOpen() {
+    AudioSelectionFixture f;
+    const auto before = f.app.audioDeviceConfiguration().effective;
+    f.type->failOpenAttempts = 1;
+    const auto failed = f.adapter.applyAudioDeviceConfiguration(f.request(96000, 512));
+    check(!failed.success && failed.rolledBack && !failed.errorMessage.empty() &&
+          f.app.audioDeviceConfiguration().canApply && f.app.audioDeviceConfiguration().effective == before &&
+          Access::blockCapacity(f.adapter) == before.bufferSize,
+          "failed hardware open restores names, rate, masks, buffer, engine and callback");
+    f.type->failStartAttempts = 1;
+    const auto startRejected = f.adapter.applyAudioDeviceConfiguration(f.request(96000, 512));
+    check(!startRejected.success && startRejected.rolledBack && f.app.audioDeviceConfiguration().effective == before,
+          "open success without a running callback still rolls back instead of claiming Apply success");
+    f.type->failOpenAttempts = 2;
+    const auto lost = f.adapter.applyAudioDeviceConfiguration(f.request(96000, 512));
+    check(!lost.success && !lost.rolledBack && f.adapter.state().status == audio::AudioDeviceStatus::error &&
+          !f.app.audioDeviceConfiguration().canApply && !Access::callbackRegistered(f.adapter),
+          "failed rollback leaves a detached error state instead of partially operational audio");
+    AudioSelectionFixture notRunning;
+    notRunning.type->failStartAttempts = 2;
+    Access::completedCalibration(notRunning.adapter);
+    const auto noCallback = notRunning.adapter.applyAudioDeviceConfiguration(notRunning.request(96000, 512));
+    check(!noCallback.success && !noCallback.rolledBack && !Access::callbackRegistered(notRunning.adapter) &&
+          notRunning.adapter.state().status == audio::AudioDeviceStatus::error &&
+          notRunning.app.loopbackLatencyReadModel().status == audio::LoopbackLatencyStatus::invalidated,
+          "rollback cannot claim recovery if the original callback also fails to run");
+}
+
+void audioSelectionRollbackPrepare() {
+    AudioSelectionFixture f;
+    f.project();
+    check(f.dispatcher.dispatch(commands::EnableInputMonitoring{}).status == commands::CommandStatus::accepted,
+          "enable manual Monitoring before reprepare rollback");
+    Access::device(*f.type).render(0.5F); f.app.synchroniseTransport();
+    const auto before = f.app.audioDeviceConfiguration().effective;
+    Access::failNextMonitoringStagingPreparation(f.adapter);
+    const auto failed = f.adapter.applyAudioDeviceConfiguration(f.request(96000, 512));
+    check(!failed.success && failed.rolledBack && f.app.audioDeviceConfiguration().effective == before &&
+          Access::monitoringDemand(f.adapter) && Access::blockCapacity(f.adapter) == before.bufferSize,
+          "candidate engine preparation failure restores the complete original configuration");
+    Access::device(*f.type).render(0.5F); f.app.synchroniseTransport();
+    check(f.app.inputMonitoringEnabled() && Access::device(*f.type).lastOutput > 0.01F,
+          "rollback restores productive manual Monitoring ON");
+}
+
+void audioSelectionRecordingWavMonitoring() {
+    AudioSelectionFixture f;
+    f.project();
+    const std::array<double, 3> rates{44100, 48000, 96000};
+    const std::array<std::uint32_t, 3> buffers{64, 512, 4096};
+    for (std::size_t i = 0; i < rates.size(); ++i) {
+        if (i == 1) {
+            const auto before = f.app.audioDeviceConfiguration().effective;
+            const auto unrepresentable = f.adapter.applyAudioDeviceConfiguration(f.request(rates[i], buffers[i]));
+            check(!unrepresentable.success && unrepresentable.rolledBack &&
+                  f.app.audioDeviceConfiguration().effective == before,
+                  "an unrepresentable fractional clock phase rejects the rate change and rolls back without rounding transport");
+        }
+        if (i != 0) {
+            check(f.dispatcher.dispatch(commands::GoToStart{}).status == commands::CommandStatus::accepted,
+                  "explicitly return to origin before switching clock formats");
+            Access::device(*f.type).render(0, buffers[i - 1]); f.app.synchroniseTransport();
+        }
+        const auto applied = f.adapter.applyAudioDeviceConfiguration(f.request(rates[i], buffers[i]));
+        if (!applied.success) std::cerr << "Recording format case " << i << ": " << applied.errorMessage << '\n';
+        check(applied.success,
+              "apply physical-format fixture before Recording");
+        const auto manual = i == 1;
+        const auto toggle = manual ? f.dispatcher.dispatch(commands::EnableInputMonitoring{})
+                                   : f.dispatcher.dispatch(commands::DisableInputMonitoring{});
+        check(toggle.status == commands::CommandStatus::accepted, "choose Monitoring manually");
+        Access::device(*f.type).render(0.25F, buffers[i]); f.app.synchroniseTransport();
+        // Also reapply while Monitoring is ON: configuration cannot change its policy.
+        check(f.adapter.applyAudioDeviceConfiguration(f.request(rates[i], buffers[i])).success,
+              "reconfigure with explicit Monitoring intent");
+        Access::device(*f.type).render(0.25F, buffers[i]); f.app.synchroniseTransport();
+        check(f.app.inputMonitoringEnabled() == manual, "Apply preserves manual Monitoring intent");
+        check(f.dispatcher.dispatch(commands::Record{}).status == commands::CommandStatus::accepted,
+              "Recording starts on the selected input");
+        for (int block = 0; block < 4; ++block) Access::device(*f.type).render(0.25F, buffers[i]);
+        const auto capture = Access::recording(f.adapter);
+        check(capture.deviceSampleRate.hertz() == rates[i] &&
+              Access::setup(f.adapter).inputDeviceName == alternateInputName &&
+              f.app.inputMonitoringEnabled() == manual,
+              "Recording snapshots the effective rate and retains the selected non-default input");
+        check(f.dispatcher.dispatch(commands::Stop{}).status == commands::CommandStatus::accepted, "stop selected-input take");
+        Access::device(*f.type).render(0.25F, buffers[i]); f.app.synchroniseTransport();
+        check(f.app.recordingPhase() == audio::RecordingPhase::complete && f.app.inputMonitoringEnabled() == manual,
+              "publication completes and Stop Record preserves manual Monitoring");
+        const auto& source = f.app.project().sources().back();
+        juce::WavAudioFormat format;
+        std::unique_ptr<juce::AudioFormatReader> wav{format.createReaderFor(
+            new juce::FileInputStream(juce::File{source.media.originalPath.string()}), true)};
+        check(wav && wav->sampleRate == rates[i] && wav->lengthInSamples == 4 * buffers[i] && wav->numChannels == 1,
+              "published WAV header and length use the effective device rate and raw frames");
+        check(f.app.project().sampleRate().hertz() == 48000 && f.app.project().sources().size() == i + 1,
+              "project clock and previously published clips survive hardware rate changes");
+    }
+}
+
+void audioSelectionLoopbackInvalidation() {
+    AudioSelectionFixture f;
+    auto request = f.request();
+    check(f.adapter.applyAudioDeviceConfiguration(request).success, "install initial selected route");
+    for (int change = 0; change < 4; ++change) {
+        Access::completedCalibration(f.adapter);
+        if (change == 0) request.inputDeviceName = inputName;
+        if (change == 1) request.outputDeviceName = alternateOutputName;
+        if (change == 2) request.sampleRate = 96000;
+        if (change == 3) request.bufferSize = 512;
+        check(f.adapter.applyAudioDeviceConfiguration(request).success, "apply one route/rate/buffer change");
+        const auto calibration = f.app.loopbackLatencyReadModel();
+        check(calibration.status == audio::LoopbackLatencyStatus::invalidated &&
+              !calibration.configurationStillCurrent && !calibration.measuredRoundTripFrames &&
+              !calibration.diagnostic.empty(), "each hardware identity/rate/buffer change invalidates the prior measurement");
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI initialiseJuce;
+    if (argc > 1) {
+        const std::string selected{argv[1]};
+        if (selected == "enumeration") audioSelectionEnumeration();
+        else if (selected == "admission") audioSelectionAdmission();
+        else if (selected == "negotiation") audioSelectionNegotiation();
+        else if (selected == "rollback_open") audioSelectionRollbackOpen();
+        else if (selected == "rollback_prepare") audioSelectionRollbackPrepare();
+        else if (selected == "recording_wav_monitoring") audioSelectionRecordingWavMonitoring();
+        else if (selected == "loopback_invalidation") audioSelectionLoopbackInvalidation();
+        else check(false, "unknown Audio Settings test case");
+        std::cout << "Audio Device Selection: " << selected << " PASS\n";
+        return 0;
+    }
     outputOnlyEnableAndIdempotence();
     monoFallbackAndRollback();
     rejectedRtPublicationRollsBackPreflight();

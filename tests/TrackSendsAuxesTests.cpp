@@ -257,6 +257,22 @@ int main() {
     check(close(postOutput.first[0], std::pow(10.0F, -6.0F / 20.0F)) &&
               postOutput.second[0] == 0.0F,
           "post-send must follow track gain, pan and the original mono pan law");
+    {
+        auto automated = postPolicy;
+        automated.tracks[0].automation = mixer::TrackAutomation{{2}, {0}, {1}};
+        auto postRamp = std::make_unique<Harness>(automated, monoSource, 3);
+        const auto postAudio = postRamp->render(8);
+        check(close(postAudio.first[0], postOutput.first[0]) &&
+              close(postAudio.second[0], 0) && close(postAudio.first[2], 0) &&
+              close(postAudio.second[2], 1) && close(postAudio.second[7], 1),
+              "automated post-fader send follows level and pan across sub-blocks");
+        automated.sends[0] = sendSpec(1, 1, 2, pre);
+        auto preRamp = std::make_unique<Harness>(automated, monoSource, 3);
+        const auto preAudio = preRamp->render(8);
+        for (std::size_t i = 0; i < 8; ++i)
+            check(close(preAudio.first[i], 0.70710678F) && close(preAudio.second[i], 0.70710678F),
+                  "pre-fader send ignores the entire volume and pan ramp");
+    }
     postPolicy.tracks[0].mix = mixer::prepare(
         mixer::TrackMixState{{}, {}, true, false});
     Harness mutedPost{postPolicy, monoSource};
