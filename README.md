@@ -1,30 +1,46 @@
 # VitaDAW
 
-**Digital Audio Workstation — C++20 / JUCE**
+**VITALAB Audio Pro · Estación de trabajo de audio digital · C++20 y JUCE**
 
-**Versión en desarrollo: 0.8.3 — Recording Reliability**
+VitaDAW permite grabar una toma, editarla sin modificar el WAV original y mezclarla con otras pistas. Un único reloj de proyecto mantiene sincronizados los clips, el metrónomo y la reproducción.
 
-**Última fase publicada: 0.8.3-C2 — Device Watchdog and Recording State Hardening**
+[Compilación](#build-actual) · [Pruebas](#validación) · [Arquitectura](docs/architecture.md) · [Decisiones de diseño](docs/decisions/README.md) · [SerxDev](https://serxdev.org)
 
-0.8.3 sigue abierta y todavía no tiene tag de cierre. El último hito cerrado y
-etiquetado es **0.8.2 — Media & Recovery Foundation**
-(`v0.8.2-media-recovery-foundation`). Es un hito de desarrollo, no una release
-estable para usuarios.
+## Estado del proyecto
+
+**15 de diciembre de 2026.** Al clonar `main` se obtiene el código de **VitaDAW 0.8.3 en desarrollo**. Los dos prototipos MONOLITH se prueban por separado en Mac con Apple Silicon. Sus fuentes y ejecutables permanecen fuera de este repositorio.
+
+| Versión | Disponibilidad | Qué se ha probado |
+| --- | --- | --- |
+| **0.8.3 · Recording Reliability** | Código público en `main` | 98/98 pruebas de regresión superadas y tres fallos conocidos documentados. |
+| **0.8.4 · MONOLITH I** | Prototipo privado | 119/119 pruebas automatizadas superadas. Prueba manual completada (10/10 pasos). |
+| **VitaDAW Studio 0.9.0 · MONOLITH II** | Prototipo privado | 126/126 pruebas automatizadas superadas. También se simularon 30 minutos de captura dual. La prueba equivalente con una interfaz física sigue pendiente. |
+
+Cada cifra corresponde a la batería de su versión. La última etiqueta pública es [0.8.2 · Media & Recovery Foundation](https://github.com/sergiodevece/VITADAW/tree/v0.8.2-media-recovery-foundation). [CMake](CMakeLists.txt) todavía identifica la aplicación como 0.8.2 mientras continúa el desarrollo de 0.8.3.
+
+## Novedades en la rama pública
+
+- **[Metrónomo durante la toma](docs/validation-metronome-hot-toggle-0.8.3.md).** Puedes activar o desactivar el clic mientras reproduces o grabas. La toma continúa, la monitorización conserva su estado y el clic vuelve a entrar a tempo. En la prueba física a 48 kHz y 512 muestras, el clic no quedó impreso en el WAV.
+- **[Doble Stop](docs/validation-double-stop-viewport-0.8.3.md).** La primera pulsación detiene la reproducción y conserva la posición. La segunda devuelve el cursor y la vista horizontal al inicio sin cambiar el zoom ni el desplazamiento vertical.
+
+## Qué se está probando en MONOLITH
+
+**MONOLITH I · 0.8.4** incorpora grabación en dos pistas mono, fundidos por región y los procesadores nativos G80 y LAB-T. En la prueba manual se grabó una toma de bajo de 15 segundos, se reprodujo, se probaron los procesadores y se volvió a abrir el proyecto guardado antes de exportar un WAV.
+
+**VitaDAW Studio 0.9.0 · MONOLITH II** añade automatización de volumen y panorama. El editor permite escuchar MIDI y convertirlo en audio para reproducirlo desde el transporte. Se puede escuchar un efecto VST3 después del máster sin imprimirlo en la toma ni en la exportación. Los inserts VST3 en tiempo real por pista y el alojamiento de Audio Units siguen pendientes.
+
+Las instrucciones y los resultados de validación que siguen corresponden a la rama pública.
 
 ## Qué es VitaDAW
 
-VitaDAW es una estación de trabajo de audio digital (DAW) nativa, en
-desarrollo. Está escrita en C++20 y usa JUCE como capa de aplicación y de
-integración con el sistema y los dispositivos de audio.
+La aplicación de escritorio separa el motor de audio de la interfaz y del acceso a los dispositivos.
 
-Sus prioridades son:
+- El procesamiento de audio en tiempo real evita bloqueos, asignaciones de memoria y operaciones de entrada y salida en el callback.
+- El núcleo se prueba sin JUCE y sin hardware de audio.
+- Los cambios del proyecto pasan por un sistema de comandos que permite desarrollar el editor sin reescribir el motor.
 
-- **el audio primero:** un motor robusto, con reglas estrictas de tiempo real
-  (sin locks, memoria dinámica ni E/S en el callback de audio);
-- **separación entre Core e interfaz:** el núcleo no depende de JUCE y se
-  prueba sin hardware;
-- **un Command System** como única vía para modificar el proyecto;
-- **modularidad**, para crecer sin reescribir el dominio.
+<details>
+<summary>Cómo se desarrolló la serie pública 0.8.3</summary>
 
 ## Cómo desarrollamos VitaDAW
 
@@ -56,6 +72,8 @@ herramienta adecuada para cada trabajo y evitar revisiones redundantes.
 Las decisiones de arquitectura y sus razones se registran en
 [`docs/decisions/`](docs/decisions/README.md); los informes de cada fase
 conservan las pruebas, limitaciones y resultados técnicos.
+
+</details>
 
 ## Estado actual — 0.8.3
 
@@ -114,7 +132,7 @@ fase 0.8.3 continúa.
 
 ## Visión (todavía no implementada)
 
-Objetivos a largo plazo, **no disponibles hoy**:
+Estas funciones siguen pendientes en el código público.
 
 - alojamiento de plugins AU/VST e integración de VitaPlug;
 - routing más flexible;
@@ -123,9 +141,9 @@ Objetivos a largo plazo, **no disponibles hoy**:
 
 ## Validación
 
-Batería de CTest de la fase 0.8.3-C2:
+Resultados de CTest en 0.8.3-C2, confirmados tras las correcciones de [doble Stop](docs/validation-double-stop-viewport-0.8.3.md) y [metrónomo](docs/validation-metronome-hot-toggle-0.8.3.md).
 
-| | |
+| Pruebas | Resultado documentado |
 |---|---|
 | Tests registrados | 101 |
 | Línea base protegida | **98/98 PASS** |
@@ -171,8 +189,8 @@ Informes técnicos de 0.8.3:
 3. **C2-3:** telemetría de xruns.
 4. **C2-4:** continuidad temporal (H-1, H-2).
 
-Fuera de Recording Reliability queda pendiente, entre otras mejoras, poder
-activar el metrónomo durante Play o Record.
+<details>
+<summary>Historial técnico desde el motor inicial hasta 0.8.2</summary>
 
 ## Historial de desarrollo
 
@@ -672,6 +690,8 @@ fase mutante futura deberá reabrir y revalidar identidad, containment,
 procedencia y los datos necesarios justo antes de actuar. Detalles:
 [`docs/design-recovery-inventory-0.8.2.md`](docs/design-recovery-inventory-0.8.2.md).
 
+</details>
+
 ## Tecnología propuesta
 
 - **C++20** para el núcleo y el callback de audio.
@@ -704,8 +724,10 @@ La integración técnica de JUCE no debe interpretarse como esa decisión.
 
 ## Build actual
 
+Desde la raíz del repositorio, utiliza CMake 3.24 o posterior, un compilador con soporte C++20 y Python 3 para las pruebas. Con un generador de configuración única, la compilación de depuración se prepara así.
+
 ```sh
-cmake -S . -B build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
 ctest --test-dir build --output-on-failure -LE characterization-red
 ```
@@ -732,7 +754,7 @@ ctest --test-dir build-core --output-on-failure
 
 ## Ejecución
 
-En macOS:
+En macOS, abre la aplicación de la compilación Debug.
 
 ```sh
 open build/vitadaw_app_artefacts/Debug/VitaDAW.app
@@ -740,6 +762,9 @@ open build/vitadaw_app_artefacts/Debug/VitaDAW.app
 
 En Windows y Linux, ejecuta `VitaDAW` desde el directorio de artefactos que
 muestre CMake al terminar el build.
+
+<details>
+<summary>Detalles de ejecución, transporte, mezclador y procesamiento de audio</summary>
 
 La ventana muestra provisionalmente el dispositivo de salida activo, sample
 rate, tamaño de buffer y canales de entrada/salida disponibles. Si el dispositivo
@@ -771,11 +796,9 @@ El chooser acepta únicamente archivos `.wav` que `juce::WavAudioFormat` pueda
 decodificar. No filtra la selección con una segunda consulta silenciosa de
 existencia: entrega la ruta al adaptador, que distingue cancelación, ausencia,
 permiso denegado, formato no soportado, fallo de decode, preparación y commit.
-Cada import crea el clip en el frame cero;
-importaciones posteriores pueden solaparse en la misma pista. `Play` reproduce
-simultáneamente todas las pistas disponibles y
-`Stop` detiene y vuelve al inicio. Si ninguna pista
-tiene un WAV válido preparado, `Play` se rechaza explícitamente.
+Cada importación crea el clip en el frame cero. Los clips pueden solaparse
+en la misma pista. `Play` reproduce las pistas simultáneamente. Durante la
+reproducción, el primer `Stop` conserva la posición y el segundo vuelve al inicio.
 
 Las pistas tienen un `TrackId` monotónico, layout mono/estéreo estable y no
 tienen relojes propios. Cada `AudioSource` y `AudioClip` posee identidad fuerte
@@ -884,8 +907,8 @@ bus.
 
 La ventana muestra también, de forma provisional, el estado, posición, duración
 y sample rate lógico del proyecto. Al llegar al final natural, el transporte
-queda en `Stopped` y conserva la posición en el final; `Stop` explícito continúa
-rebobinando a cero.
+queda en `Stopped` y conserva la posición final. Una pulsación de `Stop`
+con el transporte detenido devuelve el cursor y la vista al inicio.
 
 `RealtimeAudioEngine::processBlock` contiene el reloj, la cola de comandos, el
 recorrido del proyecto preparado, el render por pista, la acumulación y la
@@ -1010,6 +1033,12 @@ se redondean hacia arriba; incluso un recurso de un frame conserva duración.
 
 La arquitectura y las reglas de tiempo real se describen en
 [`docs/architecture.md`](docs/architecture.md).
+
+</details>
+
+<details>
+<summary>Cronología de versiones y enlaces a las pruebas de cada hito</summary>
+
 ## Historial de incrementos
 
 - **0.0.2:** aplicación JUCE y dispositivo básico.
@@ -1122,7 +1151,9 @@ La arquitectura y las reglas de tiempo real se describen en
   o borrado.
 - **0.8.3 — Recording Reliability (en desarrollo):** auditoría, resistencia,
   diagnóstico físico, ciclo de vida del dispositivo, watchdog de callbacks y
-  protocolo atómico de estados de grabación (fases A a C2).
+  protocolo atómico de estados de grabación (fases A a C2). Las dos mejoras
+  posteriores sincronizan la vista con el doble Stop y permiten cambiar el
+  estado del metrónomo durante la grabación.
 
 Las validaciones están registradas en [`docs/validation-0.0.2.md`](docs/validation-0.0.2.md),
 [`docs/validation-0.0.3.md`](docs/validation-0.0.3.md) y
@@ -1163,6 +1194,8 @@ Las validaciones están registradas en [`docs/validation-0.0.2.md`](docs/validat
 [`docs/validation-0.7.2.md`](docs/validation-0.7.2.md) y
 [`docs/validation-0.7.3.md`](docs/validation-0.7.3.md).
 
+</details>
+
 ---
 
-**Autor:** Sergio Devece · SerxDev — [Portfolio](https://serxdev.org)
+**VITALAB Audio Pro** · Sergio Devece · [SerxDev](https://serxdev.org)
